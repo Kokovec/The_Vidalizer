@@ -8,7 +8,7 @@ cmake --preset mingw-debug
 cmake --build --preset mingw-debug
 ctest --preset mingw-debug                      # unit tests
 build\debug\vidalizer.exe                       # GUI
-build\debug\vidalizer-cli.exe [--realtime] [--log alarms.jsonl] [--quiet] [--events N] file.ts   # live alarms + report
+build\debug\vidalizer-cli.exe [--realtime] [--log alarms.jsonl] [--quiet] [--events N] [-v|-vv] [--diag-log FILE] file.ts
 ```
 Release: use the `mingw-release` preset (output in `build\release`).
 
@@ -21,6 +21,8 @@ Release: use the `mingw-release` preset (output in `build\release`).
   - `analyzer`: per-PID counters, bitrates, PSI state, TR 101 290 Priority 1 checks (1.1–1.6) and an event log. Single-threaded.
   - `file_input`: file reading, with optional pacing at the PCR rate.
   - `alarm_log`: writes alarm transitions to a JSON-lines file, one object per line, flushed after each line.
+  - `log.h`: `coreLog()` returns the spdlog "core" logger. Log notable events only, never per packet.
+- `src/app/logging.*` (`vidalizer_logging` lib): spdlog setup shared by the GUI and the CLI. It creates the `app` (default), `ui` and `core` loggers sharing these sinks: colored stderr, a rotating file (5 MB × 3) and an in-memory ring buffer for the GUI Log panel.
 - `src/ui/`: ImGui app. Not yet connected to the core.
 - `src/cli/`: `vidalizer-cli`, a headless report tool.
 - `tests/`: doctest unit tests. `ts_builder.h` builds synthetic streams (PAT, PMT, PCR, nulls) to inject faults into.
@@ -53,7 +55,12 @@ Streaming video analyzer with a GUI:
 - Alarms: each error is an `ErrorEvent`. Alarms are tracked per indicator and PID, and their raise/clear changes are `AlarmEvent`s. Both are delivered through callbacks called synchronously inside `feed()`.
   - Condition alarms clear when the condition ends: sync regained, PAT or PMT received, or a packet seen on the missing PID.
   - One-off alarms (CC, sync byte, wrong table_id, scrambled PSI) clear after `alarmClearDelay` (default 1 s) with no repeat.
-  - Plan: logging is layered on these callbacks: the JSON-lines log now, then spdlog for app diagnostics, SQLite history, a Prometheus endpoint, and syslog/SNMP.
+  - Plan: measurement outputs are layered on these callbacks: the JSON-lines log now, then SQLite history, a Prometheus endpoint, and syslog/SNMP.
+- Diagnostic logging (spdlog v1.15.3, built with `SPDLOG_USE_STD_FORMAT`, so format strings are `std::format`):
+  - It's separate from the TR 101 290 alarm log.
+  - GUI: logs to `%LOCALAPPDATA%\The_Vidalizer\logs\vidalizer.log` at debug level. In Debug builds it also logs to the console. Shown in the Log panel.
+  - CLI: logs to stderr at warn level by default (`-v` info, `-vv` debug, `--diag-log FILE`). The report goes to stdout.
+  - Tests turn logging off in `tests/test_main.cpp`.
 - Tests: synthetic streams for unit tests. For checks on real captures, generate files with ffmpeg (`C:\ffmpeg\bin`), using `-f mpegts -muxrate`, with `-program` for MPTS.
 
 ## Status

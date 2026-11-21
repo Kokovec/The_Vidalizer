@@ -1,6 +1,9 @@
 #include "core/pcr_clock.h"
 
+#include "core/log.h"
+
 #include <algorithm>
+#include <format>
 
 namespace vid::core {
 
@@ -19,6 +22,10 @@ Time PcrClock::onPacket(Pid pid, std::optional<std::uint64_t> pcr, bool disconti
                 nsPerPacket_ = deltaNs / static_cast<double>(packetsSince_);
                 refTime_ += Time{static_cast<std::int64_t>(deltaNs)};
             } else {
+                coreLog()->debug("PCR discontinuity on PID {:#06x} at {:.3f} s ({}); stream clock rebased", pid,
+                                 std::chrono::duration<double>(t).count(),
+                                 discontinuity ? std::string("discontinuity_indicator set")
+                                               : std::format("PCR jumped {} ticks", static_cast<std::int64_t>(*pcr - lastPcr_)));
                 refTime_ = t;
             }
             t = refTime_;

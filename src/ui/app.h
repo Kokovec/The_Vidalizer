@@ -24,6 +24,7 @@ private:
     void drawTr101290Panel();
     void drawPidPanel();
     void drawBitratePanel();
+    void drawLogPanel();
 
     SDL_Window* window_ = nullptr;
     SDL_Renderer* renderer_ = nullptr;
@@ -31,6 +32,8 @@ private:
     bool running_ = true;
     bool showImGuiDemo_ = false;
     bool showImPlotDemo_ = false;
+    int logMinLevel_ = 2; // spdlog::level::info
+    bool logAutoScroll_ = true;
 };
 
 } // namespace vid::ui

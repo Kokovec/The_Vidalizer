@@ -135,6 +135,8 @@ private:
     Time arrival_{0};
     Time now_{0};
     bool started_ = false;
+    bool everSynced_ = false;
+    bool clockLogged_ = false;
     std::uint64_t totalPackets_ = 0;
 
     std::array<IndicatorStats, kIndicatorCount> indicators_{};

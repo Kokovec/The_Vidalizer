@@ -17,9 +17,11 @@ public:
     std::size_t read(std::span<std::uint8_t> buffer); // returns 0 at end of file
     std::uint64_t size() const { return size_; }
     std::uint64_t position() const { return position_; }
+    const std::filesystem::path& path() const { return path_; }
 
 private:
     std::ifstream file_;
+    std::filesystem::path path_;
     std::uint64_t size_ = 0;
     std::uint64_t position_ = 0;
 };

@@ -1,5 +1,7 @@
 #include "core/analyzer.h"
 
+#include "core/log.h"
+
 #include <format>
 
 namespace vid::core {
@@ -8,6 +10,7 @@ namespace {
 constexpr Time kTimerResolution = 10ms;
 
 long long toMs(Time t) { return std::chrono::duration_cast<std::chrono::milliseconds>(t).count(); }
+double toSec(Time t) { return std::chrono::duration<double>(t).count(); }
 } // namespace
 
 Analyzer::Analyzer(AnalyzerOptions options) : options_(options), framer_(*this) {}
@@ -22,8 +25,13 @@ void Analyzer::feed(std::span<const std::uint8_t> bytes, Time arrival)
 // Framing / sync (1.1, 1.2)
 // ---------------------------------------------------------------------------
 
-void Analyzer::onSyncAcquired(std::size_t)
+void Analyzer::onSyncAcquired(std::size_t packetSize)
 {
+    if (!everSynced_)
+        coreLog()->info("Sync acquired: {}-byte packets", packetSize);
+    else
+        coreLog()->info("Sync regained at {:.3f} s: {}-byte packets", toSec(now_), packetSize);
+    everSynced_ = true;
     clearCondition(Indicator::TsSyncLoss, std::nullopt);
 }
 
@@ -34,6 +42,7 @@ void Analyzer::onSyncByteError()
 
 void Analyzer::onSyncLost()
 {
+    coreLog()->warn("Sync lost at {:.3f} s", toSec(now_));
     raise(Indicator::TsSyncLoss, std::nullopt, "2 consecutive corrupted sync bytes", ErrorKind::Condition);
     // Continuity can't be judged across a sync loss.
     for (auto& [pid, st] : pidState_) {
@@ -55,6 +64,10 @@ void Analyzer::onPacket(std::span<const std::uint8_t> raw)
     now_ = options_.clock == ClockSource::Pcr
                ? pcrClock_.onPacket(p.pid, p.malformed ? std::nullopt : p.af.pcr, p.af.discontinuity)
                : arrival_;
+    if (!clockLogged_ && options_.clock == ClockSource::Pcr && pcrClock_.pid()) {
+        clockLogged_ = true;
+        coreLog()->debug("Stream clock follows PCR on PID {:#06x}", *pcrClock_.pid());
+    }
     if (!started_) {
         started_ = true;
         windowStart_ = now_;
@@ -214,6 +227,11 @@ void Analyzer::commitPat()
     }
     programs_ = std::move(next);
 
+    coreLog()->info("PAT v{}: TS id {}, {} program(s){}", *patVersion_, *tsid_, programs_.size(),
+                    networkPid_ ? std::format(", network PID {:#06x}", *networkPid_) : std::string());
+    for (const auto& [num, prog] : programs_)
+        coreLog()->debug("  program {} -> PMT PID {:#06x}", num, prog.pmtPid);
+
     std::map<Pid, Time> deadlines;
     for (const auto& [num, prog] : programs_) {
         auto old = pmtDeadlines_.find(prog.pmtPid);
@@ -230,7 +248,11 @@ void Analyzer::handlePmt(Pid pid, std::span<const std::uint8_t> section)
     auto it = programs_.find(pmt->programNumber);
     if (it == programs_.end() || it->second.pmtPid != pid) return;
     if (it->second.pmt && it->second.pmt->version == pmt->version) return;
-    it->second.pmt = std::move(*pmt);
+    const Pmt& stored = *(it->second.pmt = std::move(*pmt));
+    coreLog()->info("PMT v{} for program {} (PID {:#06x}): PCR PID {:#06x}, {} stream(s)", stored.version,
+                    stored.programNumber, pid, stored.pcrPid, stored.streams.size());
+    for (const auto& es : stored.streams)
+        coreLog()->debug("  PID {:#06x}  type {:#04x}  {}", es.pid, es.streamType, streamTypeName(es.streamType));
     rebuildPidDeadlines();
 }
 

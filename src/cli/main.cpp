@@ -1,4 +1,5 @@
 // vidalizer-cli: analyze a TS file and print a text report.
+#include "app/logging.h"
 #include "core/alarm_log.h"
 #include "core/analyzer.h"
 #include "core/file_input.h"
@@ -15,11 +16,13 @@ namespace {
 
 void usage()
 {
-    std::puts("usage: vidalizer-cli [--realtime] [--log FILE] [--quiet] [--events N] <file.ts>\n"
-              "  --realtime   pace reading at the stream's PCR rate\n"
-              "  --log FILE   append alarm raise/clear events to FILE as JSON lines\n"
-              "  --quiet      don't print alarms live while analyzing\n"
-              "  --events N   after the report, list the first N individual errors (default 0)");
+    std::puts("usage: vidalizer-cli [options] <file.ts>\n"
+              "  --realtime        pace reading at the stream's PCR rate\n"
+              "  --log FILE        append alarm raise/clear events to FILE as JSON lines\n"
+              "  --quiet           don't print alarms live while analyzing\n"
+              "  --events N        after the report, list the first N individual errors (default 0)\n"
+              "  -v, -vv           diagnostic messages on stderr: info, or debug (default: warnings)\n"
+              "  --diag-log FILE   also write diagnostic messages (debug level) to FILE");
 }
 
 double seconds(Time t) { return std::chrono::duration<double>(t).count(); }
@@ -137,10 +140,18 @@ int main(int argc, char** argv)
     bool quiet = false;
     const char* logPath = nullptr;
     const char* path = nullptr;
+    vid::logging::Options logOptions;
+    logOptions.consoleLevel = spdlog::level::warn;
 
     for (int i = 1; i < argc; ++i) {
         const std::string_view arg = argv[i];
-        if (arg == "--realtime") {
+        if (arg == "-v") {
+            logOptions.consoleLevel = spdlog::level::info;
+        } else if (arg == "-vv") {
+            logOptions.consoleLevel = spdlog::level::debug;
+        } else if (arg == "--diag-log" && i + 1 < argc) {
+            logOptions.file = argv[++i];
+        } else if (arg == "--realtime") {
             runOptions.realtime = true;
         } else if (arg == "--quiet") {
             quiet = true;
@@ -163,12 +174,12 @@ int main(int argc, char** argv)
         return 2;
     }
 
+    vid::logging::init(logOptions);
+    spdlog::debug("vidalizer-cli {} ({} build)", VIDALIZER_VERSION, VIDALIZER_BUILD_TYPE);
+
     FileInput input;
     std::string error;
-    if (!input.open(path, &error)) {
-        std::fprintf(stderr, "%s\n", error.c_str());
-        return 1;
-    }
+    if (!input.open(path, &error)) return 1; // already logged as an error
 
     AlarmLogWriter log;
     if (logPath && !log.open(logPath, &error)) {
@@ -185,5 +196,6 @@ int main(int argc, char** argv)
     runFile(input, analyzer, runOptions);
     if (!quiet) std::puts("");
     printReport(analyzer, maxEvents);
+    vid::logging::shutdown();
     return 0;
 }
