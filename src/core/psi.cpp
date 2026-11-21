@@ -164,6 +164,8 @@ std::optional<Sdt> parseSdtSection(std::span<const std::uint8_t> s)
     while (i + 5 <= end) {
         SdtService svc;
         svc.serviceId = read16(&s[i]);
+        svc.eitSchedule = (s[i + 2] & 0x02) != 0;
+        svc.eitPresentFollowing = (s[i + 2] & 0x01) != 0;
         const std::size_t descLen = read12(&s[i + 3]);
         i += 5;
         if (i + descLen > end) return std::nullopt;

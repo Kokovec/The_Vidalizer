@@ -114,7 +114,7 @@ inline Bytes makeNit(std::uint16_t networkId)
                           0xC1, 0x00, 0x00, 0xF0, 0x00, 0xF0, 0x00});
 }
 inline Bytes makeSdt(std::uint16_t tsid, std::uint16_t onid, const std::vector<std::uint16_t>& services,
-                     std::uint8_t tableId = 0x42)
+                     std::uint8_t tableId = 0x42, bool eitPf = true)
 {
     Bytes s{tableId, 0xF0, 0x00, static_cast<std::uint8_t>(tsid >> 8), static_cast<std::uint8_t>(tsid), 0xC1, 0x00, 0x00,
             static_cast<std::uint8_t>(onid >> 8), static_cast<std::uint8_t>(onid), 0xFF};
@@ -126,7 +126,9 @@ inline Bytes makeSdt(std::uint16_t tsid, std::uint16_t onid, const std::vector<s
         desc.insert(desc.end(), provider.begin(), provider.end());
         desc.push_back(static_cast<std::uint8_t>(name.size()));
         desc.insert(desc.end(), name.begin(), name.end());
-        s.insert(s.end(), {static_cast<std::uint8_t>(sid >> 8), static_cast<std::uint8_t>(sid), 0xFC,
+        // reserved bits, EIT_schedule_flag 0, EIT_present_following_flag
+        s.insert(s.end(), {static_cast<std::uint8_t>(sid >> 8), static_cast<std::uint8_t>(sid),
+                           static_cast<std::uint8_t>(eitPf ? 0xFD : 0xFC),
                            static_cast<std::uint8_t>(0x80 | (desc.size() >> 8)), static_cast<std::uint8_t>(desc.size())});
         s.insert(s.end(), desc.begin(), desc.end());
     }

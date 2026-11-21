@@ -285,7 +285,8 @@ void Analyzer::onSection(Pid pid, std::span<const std::uint8_t> section)
         if (auto sdt = parseSdtSection(section); sdt && (!tsid_ || sdt->transportStreamId == *tsid_)) {
             for (auto& svc : sdt->services) {
                 auto& slot = services_[svc.serviceId];
-                if (slot.name != svc.name || slot.provider != svc.provider || slot.serviceType != svc.serviceType) {
+                if (slot.name != svc.name || slot.provider != svc.provider || slot.serviceType != svc.serviceType ||
+                    slot.eitPresentFollowing != svc.eitPresentFollowing || slot.eitSchedule != svc.eitSchedule) {
                     if (slot.name.empty() && !svc.name.empty())
                         coreLog()->debug("Service {}: \"{}\" ({}), provider \"{}\"", svc.serviceId, svc.name,
                                          svc.serviceType ? serviceTypeName(*svc.serviceType) : "?", svc.provider);
@@ -600,8 +601,15 @@ void Analyzer::checkPriority3Timers()
     timeout(nitActualDeadline_, options_.nitInterval, Indicator::NitActualError, nitPid(), "NIT_actual (table_id 0x40)");
     timeout(sdtActualDeadline_, options_.sdtActualInterval, Indicator::SdtActualError, 0x0011,
             "SDT_actual (table_id 0x42)");
-    timeout(eitActualDeadline_, options_.eitActualInterval, Indicator::EitActualError, 0x0012,
-            "EIT p/f actual (table_id 0x4E)");
+    // EIT p/f actual is only expected when the SDT announces it (EIT_present_following_flag)
+    // for some service; until an SDT arrives, its absence is 3.5a's to report.
+    const bool eitPfAnnounced = std::any_of(services_.begin(), services_.end(),
+                                            [](const auto& kv) { return kv.second.eitPresentFollowing; });
+    if (eitPfAnnounced)
+        timeout(eitActualDeadline_, options_.eitActualInterval, Indicator::EitActualError, 0x0012,
+                "EIT p/f actual (table_id 0x4E), announced in the SDT");
+    else if (now_ > eitActualDeadline_)
+        eitActualDeadline_ = now_ + options_.eitActualInterval; // not expected: keep the timer from firing later
     timeout(tdtDeadline_, options_.tdtInterval, Indicator::TdtError, 0x0014, "TDT (table_id 0x70)");
     // The "other" tables are optional: only timed once they've been seen.
     if (nitOtherDeadline_)

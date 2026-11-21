@@ -112,7 +112,7 @@ TEST_CASE("Priority 3 on a stream without DVB SI, and turned off")
         const auto r = run(packets);
         CHECK(only(r, Indicator::SdtActualError).front().detail == "no SDT_actual (table_id 0x42) for more than 2 s");
         CHECK(sec(only(r, Indicator::SdtActualError).front().time) == doctest::Approx(2.0).epsilon(0.01));
-        CHECK(sec(only(r, Indicator::EitActualError).front().time) == doctest::Approx(2.0).epsilon(0.01));
+        CHECK(count(r->analyzer, Indicator::EitActualError) == 0); // no SDT to announce an EIT: 3.5a reports it
         CHECK(sec(only(r, Indicator::NitActualError).front().time) == doctest::Approx(10.0).epsilon(0.01));
         CHECK(only(r, Indicator::NitActualError).front().pid == Pid{0x0010});
         CHECK(sec(only(r, Indicator::TdtError).front().time) == doctest::Approx(30.0).epsilon(0.01));
@@ -279,6 +279,43 @@ TEST_CASE("3.6 EIT: EIT p/f actual missing, only one p/f section, wrong table_id
         auto packets = stream(3000);
         putSection(packets, 0x0012, makeSdt(1, 1, {1}), 1500);
         CHECK(only(run(packets), Indicator::EitActualError).size() == 1);
+    }
+}
+
+TEST_CASE("3.6a: EIT p/f is only required when the SDT announces it")
+{
+    // A stream with NIT/SDT/TDT but no EIT, as a DVB-H data multiplex has.
+    auto build = [](bool announced) {
+        StreamSpec s;
+        s.programs = {defaultProgram()};
+        s.durationMs = 6000;
+        auto packets = makeStream(s);
+        // No EIT at all; the SDT says whether there should be one.
+        for (auto& p : packets)
+            if (pidOf(p) == 0x0012) p = makePacket(kNullPid, 0, Bytes(184, 0xFF));
+        for (auto& p : packets) {
+            if (pidOf(p) != 0x0011 || !(p[1] & 0x40)) continue;
+            Bytes payload{0x00};
+            const Bytes sdt = makeSdt(1, StreamSpec::kNetworkId, {1}, 0x42, announced);
+            payload.insert(payload.end(), sdt.begin(), sdt.end());
+            payload.resize(184, 0xFF);
+            p = makePacket(0x0011, 0, payload, {.pusi = true});
+        }
+        renumberCc(packets, 0x0011);
+        return packets;
+    };
+    SUBCASE("EIT_present_following_flag = 0 for every service: no EIT expected")
+    {
+        const auto r = run(build(false));
+        CHECK(count(r->analyzer, Indicator::EitActualError) == 0);
+        CHECK(count(r->analyzer, Indicator::SdtActualError) == 0);
+        REQUIRE(r->analyzer.services().size() == 1);
+        CHECK_FALSE(r->analyzer.services().at(1).eitPresentFollowing);
+    }
+    SUBCASE("announced but missing: 3.6a")
+    {
+        const auto r = run(build(true));
+        CHECK(count(r->analyzer, Indicator::EitActualError) >= 1);
     }
 }
 

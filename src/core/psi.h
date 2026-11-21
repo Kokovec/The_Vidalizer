@@ -52,6 +52,8 @@ struct Pmt {
 // DVB SDT (EN 300 468): one service and what its service_descriptor says.
 struct SdtService {
     std::uint16_t serviceId = 0;
+    bool eitSchedule = false;         // EIT_schedule_flag: EIT schedule for it is in this TS
+    bool eitPresentFollowing = false; // EIT_present_following_flag: EIT p/f for it is in this TS
     std::optional<std::uint8_t> serviceType;
     std::string provider; // UTF-8
     std::string name;     // UTF-8
