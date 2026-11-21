@@ -13,6 +13,7 @@
 #include <algorithm>
 #include <cstdio>
 #include <cstring>
+#include <cwctype>
 
 namespace vid::ui {
 
@@ -335,6 +336,25 @@ void App::resetHistories()
     inputError_.clear();
 }
 
+bool App::isInCaptureDir(const std::string& fileUtf8) const
+{
+    std::string trimmed = fileUtf8;
+    std::erase(trimmed, '"');
+    std::error_code ec;
+    const auto dir = std::filesystem::weakly_canonical(pathFromUtf8(captureDir_), ec);
+    if (ec || dir.empty()) return false;
+    const auto file = std::filesystem::weakly_canonical(pathFromUtf8(trimmed), ec);
+    if (ec) return false;
+    // Windows paths compare case-insensitively.
+    auto lower = [](std::filesystem::path p) {
+        std::wstring s = p.make_preferred().wstring();
+        for (auto& ch : s) ch = static_cast<wchar_t>(std::towlower(ch));
+        return s;
+    };
+    const std::wstring d = lower(dir), f = lower(file.parent_path());
+    return f == d || (f.size() > d.size() && f.starts_with(d) && (f[d.size()] == L'\\' || d.ends_with(L'\\')));
+}
+
 void App::playClip(const std::filesystem::path& path)
 {
     session_.stop();
@@ -349,7 +369,13 @@ void App::startAnalysis()
 {
     std::string error;
     // Error capture applies to the analysis about to start.
-    const bool capture = !suppressCaptureOnce_;
+    bool capture = !suppressCaptureOnce_;
+    // A clip from the captures folder is never captured from again, however it was
+    // opened (Play, drag and drop, the path field): its alarms are why it exists.
+    if (capture && sourceType_ == SourceType::File && isInCaptureDir(pathBuf_)) {
+        capture = false;
+        uiLog()->info("Not capturing: the file is in the captures folder");
+    }
     if (captureEnabled_ && capture) {
         core::CaptureOptions options;
         options.directory = pathFromUtf8(captureDir_);

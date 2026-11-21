@@ -95,7 +95,12 @@ void App::drawInputPanel()
         const bool again = fieldsMatchLastRun();
         const char* label = sourceType_ == SourceType::File ? (again ? "Analyze again" : "Analyze")
                                                             : (again ? "Receive again" : "Start receiving");
-        if (ImGui::Button(label, ImVec2(-1, 0))) startAnalysis();
+        if (ImGui::Button(label, ImVec2(-1, 0))) {
+            if (again)
+                runAgain(); // exactly as last time (a played clip stays uncaptured)
+            else
+                startAnalysis();
+        }
         if (lastRun_) ImGui::SetItemTooltip("F5 runs the last analysis again, even after editing these fields.");
     }
     if (!inputError_.empty()) {

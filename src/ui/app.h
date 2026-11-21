@@ -45,6 +45,7 @@ private:
     void pollSession();
     void startAnalysis();
     void runAgain(); // the last successful start, as it was (F5)
+    bool isInCaptureDir(const std::string& fileUtf8) const;
     bool fieldsMatchLastRun() const;
     void setUdpFields(const core::UdpEndpoint& ep);
     void setSrtFields(const core::SrtEndpoint& ep);
