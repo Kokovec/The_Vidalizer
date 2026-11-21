@@ -107,6 +107,34 @@ inline Bytes makePmt(std::uint16_t program, std::uint8_t version, Pid pcrPid,
     return finishSection(std::move(s));
 }
 
+// DVB SI (EN 300 468), minimal but valid, for Priority 3.
+inline Bytes makeNit(std::uint16_t networkId)
+{
+    return finishSection({0x40, 0xF0, 0x00, static_cast<std::uint8_t>(networkId >> 8), static_cast<std::uint8_t>(networkId),
+                          0xC1, 0x00, 0x00, 0xF0, 0x00, 0xF0, 0x00});
+}
+inline Bytes makeSdt(std::uint16_t tsid, std::uint16_t onid, const std::vector<std::uint16_t>& services,
+                     std::uint8_t tableId = 0x42)
+{
+    Bytes s{tableId, 0xF0, 0x00, static_cast<std::uint8_t>(tsid >> 8), static_cast<std::uint8_t>(tsid), 0xC1, 0x00, 0x00,
+            static_cast<std::uint8_t>(onid >> 8), static_cast<std::uint8_t>(onid), 0xFF};
+    for (std::uint16_t sid : services) {
+        s.insert(s.end(), {static_cast<std::uint8_t>(sid >> 8), static_cast<std::uint8_t>(sid), 0xFC, 0x80, 0x00});
+    }
+    return finishSection(std::move(s));
+}
+// EIT present/following actual (0x4E): section 0 = present, 1 = following.
+inline Bytes makeEitPf(std::uint16_t serviceId, std::uint16_t tsid, std::uint16_t onid, std::uint8_t section,
+                       std::uint8_t lastSection = 1, std::uint8_t tableId = 0x4E)
+{
+    return finishSection({tableId, 0xF0, 0x00, static_cast<std::uint8_t>(serviceId >> 8),
+                          static_cast<std::uint8_t>(serviceId), 0xC1, section, lastSection,
+                          static_cast<std::uint8_t>(tsid >> 8), static_cast<std::uint8_t>(tsid),
+                          static_cast<std::uint8_t>(onid >> 8), static_cast<std::uint8_t>(onid), lastSection, tableId});
+}
+// TDT: short section, no CRC. 2026-11-21 12:00:00 UTC.
+inline Bytes makeTdt() { return {0x70, 0x70, 0x05, 0xEB, 0x6A, 0x12, 0x00, 0x00}; }
+
 // Tracks continuity counters and splits sections into packets.
 class Packetizer {
 public:
@@ -141,6 +169,12 @@ struct StreamSpec {
     int durationMs = 3000;
     int patIntervalMs = 100;
     int pmtIntervalMs = 100;
+    // DVB SI for Priority 3: NIT, SDT and EIT p/f (both sections) every second, a TDT
+    // every 5 s. Off: a plain stream with only PSI.
+    bool dvbSi = true;
+    int siIntervalMs = 1000;
+    int tdtIntervalMs = 5000;
+    static constexpr std::uint16_t kNetworkId = 0x0001;
     static constexpr int kTickMs = 10;
     static constexpr int kPacketsPerTick = 40; // 4000 packets/s, about 6 Mbit/s
 };
@@ -183,6 +217,17 @@ inline std::vector<Packet> makeStream(const StreamSpec& spec)
         if (t % spec.patIntervalMs == 0) pk.section(out, core::kPatPid, pat);
         if (t % spec.pmtIntervalMs == 0)
             for (const auto& p : spec.programs) pk.section(out, p.pmtPid, makePmt(p.number, 0, p.pcrPid, p.streams));
+        if (spec.dvbSi && t % spec.siIntervalMs == 0) {
+            std::vector<std::uint16_t> services;
+            for (const auto& p : spec.programs) services.push_back(p.number);
+            pk.section(out, 0x0010, makeNit(StreamSpec::kNetworkId));
+            pk.section(out, 0x0011, makeSdt(spec.tsid, StreamSpec::kNetworkId, services));
+            for (std::uint16_t sid : services) {
+                pk.section(out, 0x0012, makeEitPf(sid, spec.tsid, StreamSpec::kNetworkId, 0));
+                pk.section(out, 0x0012, makeEitPf(sid, spec.tsid, StreamSpec::kNetworkId, 1));
+            }
+        }
+        if (spec.dvbSi && t % spec.tdtIntervalMs == 0) pk.section(out, 0x0014, makeTdt());
         const bool pesStart = t % kPesEveryMs == 0;
         const std::uint64_t pts = static_cast<std::uint64_t>(t) * 90; // 90 kHz
         for (const auto& p : spec.programs) {

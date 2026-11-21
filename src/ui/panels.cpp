@@ -73,6 +73,32 @@ const char* indicatorRule(Indicator i)
                "(a PID that stopped is 1.6; a scrambled one can't be read).";
     case Indicator::CatError:
         return "Scrambled packets but no CAT (PID 0x0001), or a table_id other than 0x01 on PID 0x0001.";
+    case Indicator::NitActualError:
+        return "No NIT_actual (table_id 0x40) for more than 10 s, a table_id other than 0x40/0x41/0x72\n"
+               "on the NIT PID, or the same section again within 25 ms.";
+    case Indicator::NitOtherError:
+        return "NIT_other (0x41), once seen, absent for more than 10 s; or a section again within 25 ms.";
+    case Indicator::SiRepetitionError:
+        return "An SI section repeated less often than its table's maximum: NIT/BAT/SDT other/\n"
+               "EIT p/f other 10 s, SDT/EIT p/f actual 2 s, EIT schedule/TDT/TOT 30 s.\n"
+               "(Gaps already reported by 3.1/3.5/3.6/3.8 as a missing table aren't repeated here.)";
+    case Indicator::UnreferencedPid:
+        return "A PID (above 0x001F) that the PAT, a PMT (streams, PCR, ECM) or the CAT (EMM)\n"
+               "doesn't refer to, present for more than 0.5 s.";
+    case Indicator::SdtActualError:
+        return "No SDT_actual (0x42) for more than 2 s, a table_id other than 0x42/0x46/0x4A/0x72\n"
+               "on PID 0x0011, or the same section again within 25 ms.";
+    case Indicator::SdtOtherError: return "SDT_other (0x46), once seen, absent for more than 10 s.";
+    case Indicator::EitActualError:
+        return "No EIT present/following actual (0x4E) for more than 2 s, a table_id outside\n"
+               "0x4E-0x6F/0x72 on PID 0x0012, or the same section again within 25 ms.";
+    case Indicator::EitOtherError: return "EIT present/following other (0x4F), once seen, absent for more than 10 s.";
+    case Indicator::EitPfError:
+        return "EIT present/following actual without both sections: 0 (present) and 1 (following).";
+    case Indicator::RstError: return "A table_id other than 0x71/0x72 on PID 0x0013, or a section again within 25 ms.";
+    case Indicator::TdtError:
+        return "No TDT (0x70) for more than 30 s, a table_id other than 0x70/0x72/0x73 on\n"
+               "PID 0x0014, or a section again within 25 ms.";
     case Indicator::Count: break;
     }
     return "";
@@ -483,9 +509,27 @@ void App::drawTr101290Panel()
     const bool accuracyMeasured = std::any_of(snap_.pids.begin(), snap_.pids.end(),
                                               [](const auto& kv) { return kv.second.pcrAccuracyNs.has_value(); });
     const ImGuiTableFlags flags = ImGuiTableFlags_RowBg | ImGuiTableFlags_BordersInnerH | ImGuiTableFlags_SizingFixedFit;
-    for (int priority = 1; priority <= 2; ++priority) {
-        ImGui::SeparatorText(priority == 1 ? "Priority 1" : "Priority 2");
-        if (!ImGui::BeginTable(priority == 1 ? "p1" : "p2", 5, flags)) continue;
+    for (int priority = 1; priority <= 3; ++priority) {
+        static const char* kTitles[] = {"", "Priority 1", "Priority 2", "Priority 3 (DVB SI)"};
+        static const char* kIds[] = {"", "p1", "p2", "p3"};
+        ImGui::SeparatorText(kTitles[priority]);
+        if (priority == 3) {
+            ImGui::Checkbox("Check DVB SI", &priority3_);
+            ImGui::SetItemTooltip("NIT, SDT, EIT and TDT presence and timing, and unreferenced PIDs.\n"
+                                  "Turn off for non-DVB streams (ATSC, or plain ffmpeg output, which has\n"
+                                  "an SDT but no NIT/EIT/TDT): they fail these checks throughout.\n"
+                                  "Applies to the next analysis started. Not covered: 3.3, 3.9 and 3.10\n"
+                                  "(they need a T-STD buffer model).");
+            if (priority3_ != snap_.priority3) {
+                ImGui::SameLine();
+                ImGui::TextDisabled("(from the next analysis)");
+            }
+            if (!snap_.priority3) {
+                ImGui::TextDisabled("Not checked in this analysis.");
+                continue;
+            }
+        }
+        if (!ImGui::BeginTable(kIds[priority], 5, flags)) continue;
         ImGui::TableSetupColumn("##status");
         ImGui::TableSetupColumn("Id");
         ImGui::TableSetupColumn("Indicator", ImGuiTableColumnFlags_WidthStretch);

@@ -28,6 +28,9 @@ struct CaptureOptions {
     Time preRoll = 2s;
     Time postRoll = 2s;
     std::size_t maxClips = 100;        // per session; later alarms are not captured
+    // Alarms of this TR 101 290 priority or more urgent start a clip. Priority 3 (SI
+    // timing) is left out by default: a clip of a missing table shows nothing.
+    int maxPriority = 2;
     // The same alarm (indicator and PID) isn't captured again within this much
     // stream time, so a recurring fault doesn't use up the clips. 0 = no hold-off.
     Time sameAlarmHoldOff = 60s;

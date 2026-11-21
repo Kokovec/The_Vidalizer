@@ -360,6 +360,13 @@ bool App::isInCaptureDir(const std::string& fileUtf8) const
     return f == d || (f.size() > d.size() && f.starts_with(d) && (f[d.size()] == L'\\' || d.ends_with(L'\\')));
 }
 
+core::AnalyzerOptions App::analyzerOptions() const
+{
+    core::AnalyzerOptions o;
+    o.priority3 = priority3_;
+    return o;
+}
+
 void App::playClip(const std::filesystem::path& path)
 {
     session_.stop();
@@ -424,7 +431,7 @@ void App::startAnalysis()
         resetHistories();
         core::FileRunOptions options;
         options.realtime = realtime_;
-        if (!session_.startFile(pathFromUtf8(path), options, {}, &error))
+        if (!session_.startFile(pathFromUtf8(path), options, analyzerOptions(), &error))
             inputError_ = error;
         else
         {
@@ -443,7 +450,7 @@ void App::startAnalysis()
             return;
         }
         resetHistories();
-        if (!session_.startSrt(*ep, {}, &error))
+        if (!session_.startSrt(*ep, analyzerOptions(), &error))
             inputError_ = error;
         else
         {
@@ -461,7 +468,7 @@ void App::startAnalysis()
             return;
         }
         resetHistories();
-        if (!session_.startUdp(*ep, {}, &error))
+        if (!session_.startUdp(*ep, analyzerOptions(), &error))
             inputError_ = error;
         else
         {

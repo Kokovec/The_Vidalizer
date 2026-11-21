@@ -43,6 +43,7 @@ struct Snapshot {
     std::optional<core::Pid> networkPid;
 
     std::array<core::IndicatorStats, core::kIndicatorCount> indicators{};
+    bool priority3 = true; // the analysis checks DVB SI (TR 101 290 Priority 3)
     std::vector<core::ActiveAlarm> activeAlarms;
     std::map<core::Pid, core::PidStats> pids;
     std::map<std::uint16_t, core::ProgramInfo> programs;

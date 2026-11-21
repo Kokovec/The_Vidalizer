@@ -293,6 +293,7 @@ Snapshot Session::snapshot() const
     s.tsid = a.transportStreamId();
     s.networkPid = a.networkPid();
     for (std::size_t i = 0; i < core::kIndicatorCount; ++i) s.indicators[i] = a.indicator(static_cast<core::Indicator>(i));
+    s.priority3 = a.options().priority3;
     s.activeAlarms = a.activeAlarms();
     s.pids = a.pids();
     s.programs = a.programs();

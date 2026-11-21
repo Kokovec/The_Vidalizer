@@ -18,6 +18,32 @@ constexpr double kConstantRateTolerance = 0.02; // 2.4: interval rates within 2%
 
 double toNs(Time t) { return static_cast<double>(std::chrono::duration_cast<std::chrono::nanoseconds>(t).count()); }
 
+constexpr Time kUnreferencedGone = 5s; // 3.4a: an unreferenced PID absent this long has gone
+
+// 3.2: longest allowed gap between repeats of one section (ETSI TS 101 211). EIT
+// schedule uses the most lenient value (later days may be sent less often).
+std::optional<Time> siMaxInterval(std::uint8_t tableId)
+{
+    if (tableId == 0x40 || tableId == 0x41 || tableId == 0x4A) return 10s; // NIT, BAT
+    if (tableId == 0x42 || tableId == 0x4E) return 2s;                     // SDT, EIT p/f actual
+    if (tableId == 0x46 || tableId == 0x4F) return 10s;                    // SDT, EIT p/f other
+    if (tableId >= 0x50 && tableId <= 0x6F) return 30s;                    // EIT schedule
+    if (tableId == 0x70 || tableId == 0x73) return 30s;                    // TDT, TOT
+    return std::nullopt;
+}
+
+// CA_PIDs (ECM/EMM) in a descriptor loop: CA_descriptor (tag 0x09).
+void collectCaPids(std::span<const std::uint8_t> d, std::vector<Pid>& out)
+{
+    for (std::size_t i = 0; i + 2 <= d.size();) {
+        const std::uint8_t tag = d[i];
+        const std::size_t len = d[i + 1];
+        if (i + 2 + len > d.size()) break;
+        if (tag == 0x09 && len >= 4) out.push_back(static_cast<Pid>(((d[i + 4] & 0x1F) << 8) | d[i + 5]));
+        i += 2 + len;
+    }
+}
+
 long long toMs(Time t) { return std::chrono::duration_cast<std::chrono::milliseconds>(t).count(); }
 double toSec(Time t) { return std::chrono::duration<double>(t).count(); }
 } // namespace
@@ -96,7 +122,15 @@ void Analyzer::onPacket(std::span<const std::uint8_t> raw)
         windowStart_ = now_;
         patDeadline_ = now_ + options_.patInterval;
         nextTimerCheck_ = now_;
+        nitActualDeadline_ = now_ + options_.nitInterval;
+        sdtActualDeadline_ = now_ + options_.sdtActualInterval;
+        eitActualDeadline_ = now_ + options_.eitActualInterval;
+        tdtDeadline_ = now_ + options_.tdtInterval;
+        rebuildReferenced();
     }
+    // 3.4a: a PID the PAT/PMTs/CAT don't refer to (0x0000-0x001F are reserved for PSI/SI).
+    if (options_.priority3 && p.pid >= 0x0020 && p.pid != kNullPid && p.pid != 0x1FFB && !referenced_[p.pid])
+        unreferenced_.try_emplace(p.pid, now_ + options_.unreferencedTimeout);
 
     if (onPacket_) onPacket_(raw.first(kTsPacketSize), p.pid, now_);
 
@@ -204,7 +238,7 @@ Analyzer::CcResult Analyzer::checkContinuity(const TsPacket& p, PidState& st, Pi
 bool Analyzer::isSectionPid(Pid pid) const
 {
     return pid == kPatPid || pid == kCatPid || isPmtPid(pid) || pid == 0x0010 || pid == 0x0011 || pid == 0x0012 ||
-           pid == 0x0014 || (networkPid_ && pid == *networkPid_);
+           pid == 0x0013 || pid == 0x0014 || (networkPid_ && pid == *networkPid_);
 }
 
 void Analyzer::onSection(Pid pid, std::span<const std::uint8_t> section)
@@ -226,7 +260,21 @@ void Analyzer::onSection(Pid pid, std::span<const std::uint8_t> section)
         } else {
             catSeen_ = true;
             clearCondition(Indicator::CatError, kCatPid);
+            // EMM PIDs (3.4a)
+            std::vector<Pid> emm;
+            if (h->syntaxIndicator && section.size() >= 12)
+                collectCaPids(section.subspan(8, section.size() - 12), emm);
+            if (emm != catEmmPids_) {
+                catEmmPids_ = std::move(emm);
+                rebuildReferenced();
+            }
         }
+        return;
+    }
+
+    // Priority 3: DVB SI (NIT, SDT/BAT, EIT, RST, TDT/TOT).
+    if (pid != kPatPid && !isPmtPid(pid)) {
+        if (options_.priority3) checkSi(pid, *h);
         return;
     }
 
@@ -352,6 +400,217 @@ void Analyzer::rebuildPidDeadlines()
     pcr_ = std::move(pcr);
     esTypes_ = std::move(es);
     std::erase_if(ptsDeadlines_, [this](const auto& kv) { return !esTypes_.contains(kv.first); });
+    rebuildReferenced();
+}
+
+// ---------------------------------------------------------------------------
+// Priority 3: DVB SI (3.1, 3.2, 3.4a, 3.5, 3.6, 3.7, 3.8)
+// ---------------------------------------------------------------------------
+
+bool Analyzer::psiComplete() const
+{
+    if (!patVersion_) return false;
+    return std::all_of(programs_.begin(), programs_.end(), [](const auto& kv) { return kv.second.pmt.has_value(); });
+}
+
+// 3.4a: the PIDs the PAT, PMTs (streams, PCR, ECMs) and CAT (EMMs) refer to.
+void Analyzer::rebuildReferenced()
+{
+    referenced_.reset();
+    referenced_.set(kPatPid);
+    referenced_.set(kCatPid);
+    referenced_.set(nitPid());
+    std::vector<Pid> ca = catEmmPids_;
+    for (const auto& [num, prog] : programs_) {
+        referenced_.set(prog.pmtPid);
+        if (!prog.pmt) continue;
+        if (prog.pmt->pcrPid != kNullPid) referenced_.set(prog.pmt->pcrPid);
+        collectCaPids(prog.pmt->programDescriptors, ca);
+        for (const auto& es : prog.pmt->streams) {
+            referenced_.set(es.pid);
+            collectCaPids(es.descriptors, ca);
+        }
+    }
+    for (Pid pid : ca) referenced_.set(pid & 0x1FFF);
+    for (auto it = unreferenced_.begin(); it != unreferenced_.end();) {
+        if (referenced_[it->first]) {
+            clearCondition(Indicator::UnreferencedPid, it->first);
+            it = unreferenced_.erase(it);
+        } else {
+            ++it;
+        }
+    }
+}
+
+void Analyzer::checkSi(Pid pid, const SectionHeader& h)
+{
+    const std::uint8_t tid = h.tableId;
+    if (tid == 0x72) return; // stuffing table: allowed on every SI PID
+
+    // The table-specific indicator, and the table_ids allowed on this PID.
+    Indicator ind;
+    bool allowed;
+    if (pid == nitPid()) {
+        ind = tid == 0x41 ? Indicator::NitOtherError : Indicator::NitActualError;
+        allowed = tid == 0x40 || tid == 0x41;
+    } else if (pid == 0x0011) {
+        ind = tid == 0x46 ? Indicator::SdtOtherError : Indicator::SdtActualError;
+        allowed = tid == 0x42 || tid == 0x46 || tid == 0x4A; // SDT actual/other, BAT
+    } else if (pid == 0x0012) {
+        ind = (tid == 0x4F || (tid >= 0x60 && tid <= 0x6F)) ? Indicator::EitOtherError : Indicator::EitActualError;
+        allowed = tid >= 0x4E && tid <= 0x6F;
+    } else if (pid == 0x0013) {
+        ind = Indicator::RstError;
+        allowed = tid == 0x71;
+    } else if (pid == 0x0014) {
+        ind = Indicator::TdtError;
+        allowed = tid == 0x70 || tid == 0x73; // TDT, TOT
+    } else {
+        return;
+    }
+    if (!allowed) {
+        raise(ind, pid, std::format("table_id 0x{:02X} on PID 0x{:04X}", tid, pid));
+        return;
+    }
+
+    // The table this section belongs to may have its own presence alarm; while that's
+    // active, a long gap is already reported there, not again as 3.2.
+    std::optional<Indicator> presence;
+    switch (tid) {
+    case 0x40: presence = Indicator::NitActualError; break;
+    case 0x41: presence = Indicator::NitOtherError; break;
+    case 0x42: presence = Indicator::SdtActualError; break;
+    case 0x46: presence = Indicator::SdtOtherError; break;
+    case 0x4E: presence = Indicator::EitActualError; break;
+    case 0x4F: presence = Indicator::EitOtherError; break;
+    case 0x70: presence = Indicator::TdtError; break;
+    default: break;
+    }
+
+    // Repetition of this section: no sooner than 25 ms (the table's indicator), no
+    // later than the table's maximum (3.2).
+    const SiKey key{pid, tid, h.syntaxIndicator ? h.tableIdExtension : std::uint16_t{0},
+                    h.syntaxIndicator ? h.sectionNumber : std::uint8_t{0}};
+    auto [it, first] = siLastSeen_.try_emplace(key, now_);
+    if (!first) {
+        const Time gap = now_ - it->second;
+        it->second = now_;
+        if (gap < options_.siMinInterval) {
+            raise(ind, pid,
+                  std::format("table_id 0x{:02X} section {} again after {:.1f} ms (min {} ms)", tid, key.section,
+                              toNs(gap) / 1e6, toMs(options_.siMinInterval)));
+        } else if (const auto max = siMaxInterval(tid); max && gap > *max) {
+            const bool absenceReported = presence && alarms_.contains(alarmKey(*presence, pid));
+            if (!absenceReported)
+                raise(Indicator::SiRepetitionError, pid,
+                      std::format("table_id 0x{:02X} section {} after {:.1f} s (max {} s)", tid, key.section,
+                                  toSec(gap), toMs(*max) / 1000));
+        }
+    }
+
+    // Presence (the table has arrived: its timeout starts over).
+    switch (tid) {
+    case 0x40:
+        nitActualDeadline_ = now_ + options_.nitInterval;
+        clearCondition(Indicator::NitActualError, pid);
+        break;
+    case 0x41:
+        nitOtherDeadline_ = now_ + options_.nitInterval;
+        clearCondition(Indicator::NitOtherError, pid);
+        break;
+    case 0x42:
+        sdtActualDeadline_ = now_ + options_.sdtActualInterval;
+        clearCondition(Indicator::SdtActualError, pid);
+        break;
+    case 0x46:
+        sdtOtherDeadline_ = now_ + options_.sdtOtherInterval;
+        clearCondition(Indicator::SdtOtherError, pid);
+        break;
+    case 0x4E:
+        eitActualDeadline_ = now_ + options_.eitActualInterval;
+        clearCondition(Indicator::EitActualError, pid);
+        checkEitPf(h);
+        break;
+    case 0x4F:
+        eitOtherDeadline_ = now_ + options_.eitOtherInterval;
+        clearCondition(Indicator::EitOtherError, pid);
+        break;
+    case 0x70:
+        tdtDeadline_ = now_ + options_.tdtInterval;
+        clearCondition(Indicator::TdtError, pid);
+        break;
+    default: break;
+    }
+}
+
+// 3.6c: EIT present/following has two sections per service (0 = present, 1 =
+// following); both must be there.
+void Analyzer::checkEitPf(const SectionHeader& h)
+{
+    if (!h.syntaxIndicator) return;
+    if (h.lastSectionNumber < 1) {
+        raise(Indicator::EitPfError, 0x0012,
+              std::format("EIT p/f for service {} has last_section_number 0 (needs sections 0 and 1)",
+                          h.tableIdExtension));
+        return;
+    }
+    if (h.sectionNumber > 1) return;
+    auto [it, first] = eitPf_.try_emplace(h.tableIdExtension);
+    EitPf& e = it->second;
+    if (first) e.firstSeen = now_;
+    e.section[h.sectionNumber] = now_;
+    const int other = 1 - h.sectionNumber;
+    const bool missing = !e.section[other] || now_ - *e.section[other] > options_.eitActualInterval;
+    if (missing && now_ - e.firstSeen > options_.eitActualInterval)
+        raise(Indicator::EitPfError, 0x0012,
+              std::format("EIT p/f for service {}: no section {} ({}) for more than {} s", h.tableIdExtension, other,
+                          other == 0 ? "present" : "following", toMs(options_.eitActualInterval) / 1000));
+}
+
+void Analyzer::checkPriority3Timers()
+{
+    auto timeout = [this](Time& deadline, Time interval, Indicator ind, Pid pid, const char* what) {
+        if (now_ <= deadline) return;
+        raise(ind, pid, std::format("no {} for more than {} s", what, toMs(interval) / 1000), ErrorKind::Condition);
+        deadline = now_ + interval;
+    };
+    timeout(nitActualDeadline_, options_.nitInterval, Indicator::NitActualError, nitPid(), "NIT_actual (table_id 0x40)");
+    timeout(sdtActualDeadline_, options_.sdtActualInterval, Indicator::SdtActualError, 0x0011,
+            "SDT_actual (table_id 0x42)");
+    timeout(eitActualDeadline_, options_.eitActualInterval, Indicator::EitActualError, 0x0012,
+            "EIT p/f actual (table_id 0x4E)");
+    timeout(tdtDeadline_, options_.tdtInterval, Indicator::TdtError, 0x0014, "TDT (table_id 0x70)");
+    // The "other" tables are optional: only timed once they've been seen.
+    if (nitOtherDeadline_)
+        timeout(*nitOtherDeadline_, options_.nitInterval, Indicator::NitOtherError, nitPid(),
+                "NIT_other (table_id 0x41)");
+    if (sdtOtherDeadline_)
+        timeout(*sdtOtherDeadline_, options_.sdtOtherInterval, Indicator::SdtOtherError, 0x0011,
+                "SDT_other (table_id 0x46)");
+    if (eitOtherDeadline_)
+        timeout(*eitOtherDeadline_, options_.eitOtherInterval, Indicator::EitOtherError, 0x0012,
+                "EIT p/f other (table_id 0x4F)");
+
+    // 3.4a: judged once the PAT and every PMT are known (until then, everything is
+    // unreferenced). Raised once per appearance; cleared when the PID becomes
+    // referenced or is gone for 5 s.
+    if (!psiComplete()) return;
+    for (auto it = unreferenced_.begin(); it != unreferenced_.end();) {
+        const Pid pid = it->first;
+        const auto seen = pidStats_.find(pid);
+        if (seen == pidStats_.end() || now_ - seen->second.lastSeen > kUnreferencedGone) {
+            clearCondition(Indicator::UnreferencedPid, pid);
+            it = unreferenced_.erase(it);
+            continue;
+        }
+        if (now_ >= it->second && !alarms_.contains(alarmKey(Indicator::UnreferencedPid, pid))) {
+            raise(Indicator::UnreferencedPid, pid,
+                  std::format("not referenced by the PAT, a PMT or the CAT for more than {} ms",
+                              toMs(options_.unreferencedTimeout)),
+                  ErrorKind::Condition);
+        }
+        ++it;
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -506,6 +765,7 @@ void Analyzer::checkTimers()
             deadline = now_ + options_.ptsInterval;
         }
     }
+    if (options_.priority3) checkPriority3Timers();
     expireAlarms();
 }
 

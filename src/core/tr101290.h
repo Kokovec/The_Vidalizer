@@ -8,7 +8,8 @@
 
 namespace vid::core {
 
-// ETSI TR 101 290 indicators: Priority 1 and 2 (Priority 3 to come).
+// ETSI TR 101 290 indicators: Priority 1, 2 and 3 (3.3, 3.9 and 3.10, which need a
+// T-STD buffer model, are not implemented).
 enum class Indicator : std::uint8_t {
     TsSyncLoss,            // 1.1
     SyncByteError,         // 1.2
@@ -23,6 +24,17 @@ enum class Indicator : std::uint8_t {
     PcrAccuracyError,      // 2.4
     PtsError,              // 2.5
     CatError,              // 2.6
+    NitActualError,        // 3.1a
+    NitOtherError,         // 3.1b
+    SiRepetitionError,     // 3.2
+    UnreferencedPid,       // 3.4a
+    SdtActualError,        // 3.5a
+    SdtOtherError,         // 3.5b
+    EitActualError,        // 3.6a
+    EitOtherError,         // 3.6b
+    EitPfError,            // 3.6c
+    RstError,              // 3.7
+    TdtError,              // 3.8
     Count
 };
 
@@ -48,6 +60,17 @@ inline constexpr std::array<IndicatorInfo, kIndicatorCount> kIndicatorInfo{{
     {"2.4", "PCR_accuracy_error", 2},
     {"2.5", "PTS_error", 2},
     {"2.6", "CAT_error", 2},
+    {"3.1a", "NIT_actual_error", 3},
+    {"3.1b", "NIT_other_error", 3},
+    {"3.2", "SI_repetition_error", 3},
+    {"3.4a", "Unreferenced_PID", 3},
+    {"3.5a", "SDT_actual_error", 3},
+    {"3.5b", "SDT_other_error", 3},
+    {"3.6a", "EIT_actual_error", 3},
+    {"3.6b", "EIT_other_error", 3},
+    {"3.6c", "EIT_PF_error", 3},
+    {"3.7", "RST_error", 3},
+    {"3.8", "TDT_error", 3},
 }};
 
 inline const IndicatorInfo& info(Indicator i) { return kIndicatorInfo[static_cast<std::size_t>(i)]; }

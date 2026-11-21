@@ -7,6 +7,7 @@
 #include "core/ts_framer.h"
 
 #include <array>
+#include <bitset>
 #include <deque>
 #include <functional>
 #include <map>
@@ -32,6 +33,18 @@ struct AnalyzerOptions {
     Time pcrDiscontinuity = 100ms;      // 2.3b: a larger jump (or any backwards) needs the discontinuity flag
     Time pcrAccuracy = 500ns;           // 2.4: max PCR error (constant-bitrate streams)
     Time ptsInterval = 700ms;           // 2.5: max gap between PTSs on a video/audio PID
+
+    // Priority 3: DVB SI. Turn off for non-DVB streams (ATSC, plain ffmpeg output),
+    // which don't carry NIT/EIT/TDT and would fail these checks throughout.
+    bool priority3 = true;
+    Time siMinInterval = 25ms;          // 3.1/3.5/3.6/3.7/3.8: the same section again sooner is an error
+    Time nitInterval = 10s;             // 3.1a/b
+    Time sdtActualInterval = 2s;        // 3.5a
+    Time sdtOtherInterval = 10s;        // 3.5b
+    Time eitActualInterval = 2s;        // 3.6a (EIT p/f actual)
+    Time eitOtherInterval = 10s;        // 3.6b (EIT p/f other)
+    Time tdtInterval = 30s;             // 3.8
+    Time unreferencedTimeout = 500ms;   // 3.4a
     Time bitrateWindow = 1s;
     Time alarmClearDelay = 1s; // one-off errors (CC, sync byte, ...) clear after this long without a repeat
     std::size_t maxEvents = 10000; // oldest error events are dropped beyond this
@@ -143,6 +156,12 @@ private:
     void checkPcr(const TsPacket& p, PidStats& stats);
     void checkPcrAccuracy(Pid pid, PcrState& st, PidStats& stats);
     void checkPes(const TsPacket& p);
+    void checkSi(Pid pid, const SectionHeader& h);       // Priority 3, on each valid SI section
+    void checkEitPf(const SectionHeader& h);             // 3.6c
+    void checkPriority3Timers();
+    void rebuildReferenced();                            // 3.4a
+    bool psiComplete() const;                            // PAT and every PMT received
+    Pid nitPid() const { return networkPid_.value_or(Pid{0x0010}); }
     void handlePat(std::span<const std::uint8_t> section, const SectionHeader& h);
     void commitPat();
     void handlePmt(Pid pid, std::span<const std::uint8_t> section);
@@ -218,6 +237,26 @@ private:
     std::map<Pid, Time> ptsDeadlines_;    // from each such PID's first PES start (2.5)
     bool catSeen_ = false;                // 2.6
     Time nextCatError_{0};
+
+    // Priority 3
+    struct SiKey {
+        Pid pid;
+        std::uint8_t tableId;
+        std::uint16_t extension;
+        std::uint8_t section;
+        auto operator<=>(const SiKey&) const = default;
+    };
+    std::map<SiKey, Time> siLastSeen_;            // per section, for the 25 ms and maximum-interval rules
+    Time nitActualDeadline_{0}, sdtActualDeadline_{0}, eitActualDeadline_{0}, tdtDeadline_{0};
+    std::optional<Time> nitOtherDeadline_, sdtOtherDeadline_, eitOtherDeadline_; // once seen
+    struct EitPf {
+        Time firstSeen{0};
+        std::optional<Time> section[2];
+    };
+    std::map<std::uint16_t, EitPf> eitPf_;        // per service_id (3.6c)
+    std::bitset<8192> referenced_;                 // 3.4a: PIDs the PAT/PMTs/CAT refer to
+    std::vector<Pid> catEmmPids_;
+    std::map<Pid, Time> unreferenced_;             // PID -> next time to raise (first seen + timeout)
 };
 
 } // namespace vid::core

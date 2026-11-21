@@ -81,7 +81,7 @@ void ErrorCapture::onPacket(std::span<const std::uint8_t> packet, Pid pid, Time 
 
 void ErrorCapture::onAlarm(const AlarmEvent& e)
 {
-    if (e.transition != AlarmTransition::Raised) return;
+    if (e.transition != AlarmTransition::Raised || info(e.indicator).priority > options_.maxPriority) return;
     const auto key = std::make_pair(e.indicator, e.pid ? int{*e.pid} : -1);
     if (clip_) { // already recording: this error is in the clip too
         clip_->alarms.push_back(e);

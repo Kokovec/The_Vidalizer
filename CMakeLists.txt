@@ -248,6 +248,7 @@ if(VIDALIZER_BUILD_TESTS)
     tests/test_main.cpp
     tests/test_parsing.cpp
     tests/test_priority2.cpp
+    tests/test_priority3.cpp
     tests/test_session.cpp
     tests/test_srt.cpp
     tests/test_tr101290.cpp

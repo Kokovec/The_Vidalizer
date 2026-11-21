@@ -45,6 +45,7 @@ private:
     void pollSession();
     void startAnalysis();
     void runAgain(); // the last successful start, as it was (F5)
+    core::AnalyzerOptions analyzerOptions() const; // for the next analysis
     bool isInCaptureDir(const std::string& fileUtf8) const;
     bool fieldsMatchLastRun() const;
     void setUdpFields(const core::UdpEndpoint& ep);
@@ -103,6 +104,9 @@ private:
     int videoTexWidth_ = 0, videoTexHeight_ = 0;
     int videoTexColorspace_ = 0;
     bool videoDrained_ = false; // endOfStream() sent for the finished file
+
+    // TR 101 290 Priority 3 (DVB SI) for the next analysis
+    bool priority3_ = true;
 
     // Error capture
     bool captureEnabled_ = true;

@@ -11,7 +11,7 @@ build\debug\vidalizer.exe [file.ts | udp://... | srt://...]  # GUI
 build\debug\vidalizer-cli.exe [options] file.ts | udp://[src@]addr:port[?iface=IP&encap=auto|udp|rtp] | rtp://... | srt://...
 #   srt://host:port (caller) | srt://[bind_ip]:port (listener)
 #     [?mode=caller|listener&streamid=&passphrase=&pbkeylen=16|24|32&latency=MS&adapter=IP&timeout=MS]
-#   options: --realtime --duration S --log alarms.jsonl --capture DIR --quiet --events N --interfaces -v|-vv --diag-log FILE
+#   options: --realtime --duration S --log alarms.jsonl --capture DIR --no-p3 --quiet --events N --interfaces -v|-vv --diag-log FILE
 ```
 Release: use the `mingw-release` preset (output in `build\release`).
 The first build of each preset also builds FFmpeg (a few minutes); it needs MSYS2's `make`, `nasm` (`mingw-w64-x86_64-nasm`) and `diffutils`.
@@ -22,7 +22,7 @@ The first build of each preset also builds FFmpeg (a few minutes); it needs MSYS
   - `ts_packet`: header and adaptation field parsing, including PCR.
   - `section`: PSI section reassembly. `psi`: PAT/PMT parsing and CRC checks.
   - `pcr_clock`: stream time from the first PCR PID, extrapolated between PCRs from the last interval's packet rate. Used to time files read faster than real time. The extrapolation stops where the next PCR is due (one interval on), because in VBR streams (ffmpeg's default) the rate swings 50x between intervals and once ran the clock ahead into false PAT/PMT errors. If the PCR is over 1 s overdue (`kLatePcr`) the clock runs on, so a stopped PCR still lets timeouts fire.
-  - `analyzer`: per-PID counters, bitrates, PSI state, TR 101 290 Priority 1 (1.1–1.6) and Priority 2 (2.1–2.6) checks and an event log. Single-threaded. `PidStats` also holds PCR stats (max interval, accuracy, constant-rate flag).
+  - `analyzer`: per-PID counters, bitrates, PSI state, TR 101 290 Priority 1 (1.1–1.6), 2 (2.1–2.6) and 3 (3.1, 3.2, 3.4a, 3.5–3.8) checks and an event log. Single-threaded. `PidStats` also holds PCR stats (max interval, accuracy, constant-rate flag).
   - `file_input`: file reading, with optional pacing at the PCR rate.
   - `udp_input`: UDP/RTP input (IPv4) using Winsock, with POSIX branches kept. It provides:
     - URL parsing
@@ -63,7 +63,7 @@ The first build of each preset also builds FFmpeg (a few minutes); it needs MSYS
 ## Purpose
 Streaming video analyzer with a GUI:
 - Reads MPEG-TS, both SPTS and MPTS.
-- Shows ETSI TR 101 290 measurements (Priority 1, 2 and 3 checks; 1 and 2 done).
+- Shows ETSI TR 101 290 measurements (Priority 1, 2 and 3 checks; all done except 3.3, 3.9, 3.10).
 - Shows stream metrics and analytics (bitrates, PIDs, PSI/SI tables, PCR, and so on).
 - Inputs (all required):
   - TS file: 188- or 204-byte packets, with optional real-time pacing.
@@ -109,7 +109,16 @@ Streaming video analyzer with a GUI:
   - 2.4: least-squares fit of PCR against packet position over the last 1 s (>= 10 PCRs); the newest PCR's distance from the line is its error (limit 500 ns). Only judged when every interval's rate is within 2% of the fit (constant bitrate); VBR streams are "not measured", shown grey "n/a (VBR)" in the GUI.
   - 2.5: video/audio PIDs from the PMTs (`isVideoStreamType`, `isAudioStreamType`; not 0x06 private data). Timed from the PID's first PES start; raised only while the PID is flowing (seen in the last 350 ms), so a stopped PID is left to 1.6. Scrambled PES starts reset the timer (the PTS can't be read).
   - 2.6: scrambled packets while no CAT has been seen (raised at most once a second, a condition cleared by a CAT), or a table_id other than 0x01 on PID 0x0001.
-  - Priority 3 isn't implemented. Test files for real-world faults live outside the repo (`C:\Download\MPEGTS_Tests\testfiles`): mpegts-* exercise P1/P2 (pes-length and pts-dts-monotonicity aren't TR 101 290 checks), klv-* are KLV payload faults (not TS-level).
+  - Priority 3 (DVB SI), on unless `AnalyzerOptions::priority3` is off (GUI checkbox in the TR 101 290 panel, CLI `--no-p3`). Not implemented: 3.3, 3.9, 3.10 (T-STD buffer model).
+    - Presence: NIT_actual (0x40) 10 s, SDT_actual (0x42) 2 s, EIT p/f actual (0x4E) 2 s, TDT (0x70) 30 s, timed from the start (condition alarms on the NIT PID / 0x11 / 0x12 / 0x14). NIT/SDT/EIT "other" (0x41/0x46/0x4F) are timed only once seen.
+    - Wrong table_id on an SI PID goes to that PID's indicator (NIT: 0x40/0x41; 0x11: 0x42/0x46/0x4A; 0x12: 0x4E–0x6F; 0x13: 0x71; 0x14: 0x70/0x73; 0x72 stuffing allowed everywhere).
+    - The same section (table_id, extension, section_number) again within 25 ms goes to the table's indicator; longer than its maximum (TS 101 211: NIT/BAT 10 s, SDT/EIT p/f actual 2 s, other 10 s, EIT schedule/TDT/TOT 30 s) is 3.2, unless the table's presence alarm is already active (no double report).
+    - 3.4a: PIDs >= 0x20 (not null, not 0x1FFB) not referenced by the PAT, PMTs (streams, PCR, CA_descriptor ECMs) or CAT (EMMs), judged once the PAT and all PMTs are known; raised once per appearance after 0.5 s, cleared when referenced or gone 5 s.
+    - 3.6c: EIT p/f actual needs sections 0 and 1 per service (raised when one is missing for more than 2 s, or last_section_number is 0).
+    - SI intervals use the stream clock: a file blasted over UDP faster than real time looks like SI repeated too fast (tests wait for the specific alarm).
+    - Capture clips are only made for Priority 1 and 2 alarms (`CaptureOptions::maxPriority`).
+    - The test builder emits DVB SI (NIT, SDT, EIT p/f sections 0 and 1 every second, TDT every 5 s; `StreamSpec::dvbSi`).
+  - Test files for real-world faults live outside the repo (`C:\Download\MPEGTS_Tests\testfiles`): mpegts-* exercise P1/P2 (pes-length and pts-dts-monotonicity aren't TR 101 290 checks), klv-* are KLV payload faults (not TS-level).
 - Alarms: each error is an `ErrorEvent`. Alarms are tracked per indicator and PID, and their raise/clear changes are `AlarmEvent`s. Both are delivered through callbacks called synchronously inside `feed()`.
   - Condition alarms clear when the condition ends: sync regained, PAT or PMT received, or a packet seen on the missing PID.
   - One-off alarms (CC, sync byte, wrong table_id, scrambled PSI) clear after `alarmClearDelay` (default 1 s) with no repeat.
@@ -124,5 +133,5 @@ Streaming video analyzer with a GUI:
 ## Status
 2026-11-21:
 - Done: the core engine, file input, CLI, raise/clear alarms, spdlog diagnostics, the GUI connected to the engine through `Session` with live panels, UDP/RTP input (unicast, multicast, SSM), SRT input (caller and listener, encryption) in the core, CLI and GUI, a video window (FFmpeg decoding), and error capture (TS clips around alarms) in the core, CLI and GUI.
-- Priority 2 (2.1–2.6) is done in the core, CLI and GUI.
-- Next: HTTP/HLS, the Priority 3 checks, and an alarm JSON log option in the GUI.
+- Priority 2 (2.1–2.6) and Priority 3 (3.1, 3.2, 3.4a, 3.5–3.8) are done in the core, CLI and GUI.
+- Next: HTTP/HLS, and an alarm JSON log option in the GUI.

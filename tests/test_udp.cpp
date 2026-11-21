@@ -209,7 +209,9 @@ TEST_CASE("Analyzer::advance raises timeout alarms when a live input goes quiet"
     CHECK(raised(Indicator::PatError) == 1);
     CHECK(raised(Indicator::PmtError) == 1);
     CHECK(raised(Indicator::PidError) == 2); // both ES PIDs, after the 5 s timeout
-    CHECK(a.activeAlarms().size() == 4);
+    CHECK(raised(Indicator::SdtActualError) == 1); // and the DVB SI stopped too (2 s)
+    CHECK(raised(Indicator::EitActualError) == 1);
+    CHECK(a.activeAlarms().size() == 6);
 
     AnalyzerOptions pcr; // advance() is a no-op with the PCR clock
     Analyzer b(pcr);
@@ -351,8 +353,13 @@ TEST_CASE("Session receives plain UDP; alarms rise when the sender stops")
     CHECK(s.programs.size() == 1);
     CHECK(s.indicators[static_cast<std::size_t>(Indicator::ContinuityCountError)].count == 0);
 
-    // Nothing more arrives: within about 0.5 s the PAT and PMT alarms are raised.
-    REQUIRE(waitFor([&] { return session.snapshot().activeAlarms.size() >= 2; }, 2s));
+    // Nothing more arrives: within about 0.5 s the PAT and PMT alarms are raised. (The
+    // stream was sent in a burst, so by arrival time its SI also looks repeated too
+    // fast: wait for the PAT alarm itself.)
+    REQUIRE(waitFor([&] {
+        const auto active = session.snapshot().activeAlarms;
+        return std::any_of(active.begin(), active.end(), [](const ActiveAlarm& a) { return a.indicator == Indicator::PatError; });
+    }, 2s));
     std::vector<AlarmEvent> alarms;
     session.drainAlarms(alarms);
     CHECK(std::any_of(alarms.begin(), alarms.end(), [](const AlarmEvent& e) { return e.indicator == Indicator::PatError; }));

@@ -45,6 +45,7 @@ void usage()
               "    --realtime        files: pace reading at the stream's PCR rate\n"
               "    --duration S      stop after S seconds (network inputs run until Ctrl+C otherwise)\n"
               "    --log FILE        append alarm raise/clear events to FILE as JSON lines\n"
+              "    --no-p3           skip TR 101 290 Priority 3 (DVB SI: NIT/SDT/EIT/TDT); for non-DVB streams\n"
               "    --capture DIR     on each alarm raised, save 2 s before to 2 s after as a .ts clip in DIR\n"
               "                      (from the last video key frame up to 8 s earlier, so the video plays)\n"
               "    --quiet           don't print alarms live while analyzing\n"
@@ -167,8 +168,12 @@ void printReport(const Analyzer& a, std::size_t maxEvents)
             std::puts(", accuracy not measured (variable bitrate)");
     }
 
-    for (int priority = 1; priority <= 2; ++priority) {
-        std::printf("\nTR 101 290 Priority %d\n", priority);
+    for (int priority = 1; priority <= 3; ++priority) {
+        if (priority == 3 && !a.options().priority3) {
+            std::puts("\nTR 101 290 Priority 3: not checked (--no-p3)");
+            continue;
+        }
+        std::printf("\nTR 101 290 Priority %d%s\n", priority, priority == 3 ? " (DVB SI)" : "");
         for (std::size_t i = 0; i < kIndicatorCount; ++i) {
             const auto ind = static_cast<Indicator>(i);
             if (info(ind).priority != priority) continue;
@@ -211,6 +216,7 @@ int main(int argc, char** argv)
     bool quiet = false;
     const char* logPath = nullptr;
     const char* captureDir = nullptr;
+    bool noP3 = false;
     const char* path = nullptr;
     vid::logging::Options logOptions;
     logOptions.consoleLevel = spdlog::level::warn;
@@ -229,6 +235,8 @@ int main(int argc, char** argv)
             quiet = true;
         } else if (arg == "--log" && i + 1 < argc) {
             logPath = argv[++i];
+        } else if (arg == "--no-p3") {
+            noP3 = true;
         } else if (arg == "--capture" && i + 1 < argc) {
             captureDir = argv[++i];
         } else if (arg == "--events" && i + 1 < argc) {
@@ -285,6 +293,7 @@ int main(int argc, char** argv)
 
     AnalyzerOptions analyzerOptions;
     if (network) analyzerOptions.clock = ClockSource::Arrival;
+    analyzerOptions.priority3 = !noP3;
     Analyzer analyzer(analyzerOptions);
     std::optional<ErrorCapture> capture;
     if (captureDir) {

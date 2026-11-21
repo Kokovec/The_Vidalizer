@@ -132,11 +132,13 @@ TEST_CASE("PCR clock tracks a constant-bitrate stream")
     StreamSpec spec;
     spec.programs = {defaultProgram()};
     spec.durationMs = 3000;
+    const auto packets = makeStream(spec);
     Analyzer a;
-    a.feed(flatten(makeStream(spec)));
-    // Time starts at the first PCR (packet 2, after PAT and PMT); packets are 250 us apart;
+    a.feed(flatten(packets));
+    // Time starts at the first PCR (after the PSI/SI at t = 0); packets are 250 us apart;
     // the last is packet 11999.
-    CHECK(std::chrono::duration<double>(a.now()).count() == doctest::Approx((11999 - 2) * 0.00025));
+    const std::size_t firstPcr = findPacket(packets, 0x101);
+    CHECK(std::chrono::duration<double>(a.now()).count() == doctest::Approx((11999.0 - static_cast<double>(firstPcr)) * 0.00025));
     CHECK(a.clockPid() == Pid{0x101});
 }
 
