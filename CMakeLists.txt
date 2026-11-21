@@ -58,19 +58,77 @@ target_include_directories(imgui SYSTEM PUBLIC
 )
 target_link_libraries(imgui PUBLIC SDL3::SDL3-static)
 
+function(vid_warnings target)
+  target_compile_options(${target} PRIVATE -Wall -Wextra -Wpedantic)
+endfunction()
+
+# Static-link the MinGW runtime so executables run without MSYS2 on PATH.
+function(vid_static_runtime target)
+  target_link_options(${target} PRIVATE -static-libgcc -static-libstdc++ -static)
+endfunction()
+
 # ---------------------------------------------------------------------------
-# Application
+# Analysis engine (no UI dependencies)
+# ---------------------------------------------------------------------------
+add_library(vidalizer_core STATIC
+  src/core/analyzer.cpp
+  src/core/crc32.cpp
+  src/core/file_input.cpp
+  src/core/pcr_clock.cpp
+  src/core/psi.cpp
+  src/core/section.cpp
+  src/core/ts_framer.cpp
+  src/core/ts_packet.cpp
+)
+target_include_directories(vidalizer_core PUBLIC src)
+vid_warnings(vidalizer_core)
+
+# ---------------------------------------------------------------------------
+# GUI application
 # ---------------------------------------------------------------------------
 add_executable(vidalizer
   src/main.cpp
   src/ui/app.cpp
 )
-target_include_directories(vidalizer PRIVATE src)
-target_compile_options(vidalizer PRIVATE -Wall -Wextra -Wpedantic)
-target_link_libraries(vidalizer PRIVATE imgui)
-# Static-link the MinGW runtime so the exe runs without MSYS2 on PATH.
-target_link_options(vidalizer PRIVATE -static-libgcc -static-libstdc++ -static)
+vid_warnings(vidalizer)
+vid_static_runtime(vidalizer)
+target_link_libraries(vidalizer PRIVATE vidalizer_core imgui)
 # GUI subsystem in Release (no console window); keep the console in Debug for logs.
 if(CMAKE_BUILD_TYPE STREQUAL "Release")
   set_target_properties(vidalizer PROPERTIES WIN32_EXECUTABLE TRUE)
+endif()
+
+# ---------------------------------------------------------------------------
+# Command-line analyzer
+# ---------------------------------------------------------------------------
+add_executable(vidalizer-cli src/cli/main.cpp)
+vid_warnings(vidalizer-cli)
+vid_static_runtime(vidalizer-cli)
+target_link_libraries(vidalizer-cli PRIVATE vidalizer_core)
+
+# ---------------------------------------------------------------------------
+# Unit tests
+# ---------------------------------------------------------------------------
+option(VIDALIZER_BUILD_TESTS "Build unit tests" ON)
+if(VIDALIZER_BUILD_TESTS)
+  set(DOCTEST_NO_INSTALL ON CACHE BOOL "" FORCE)
+  FetchContent_Declare(doctest
+    GIT_REPOSITORY https://github.com/doctest/doctest.git
+    GIT_TAG        v2.5.2
+    GIT_SHALLOW    TRUE
+  )
+  FetchContent_MakeAvailable(doctest)
+
+  enable_testing()
+  add_executable(vidalizer_tests
+    tests/test_main.cpp
+    tests/test_parsing.cpp
+    tests/test_tr101290.cpp
+  )
+  vid_warnings(vidalizer_tests)
+  # Tests use designated initializers that intentionally omit fields.
+  target_compile_options(vidalizer_tests PRIVATE -Wno-missing-field-initializers)
+  vid_static_runtime(vidalizer_tests)
+  target_link_libraries(vidalizer_tests PRIVATE vidalizer_core doctest::doctest)
+  add_test(NAME vidalizer_tests COMMAND vidalizer_tests)
 endif()

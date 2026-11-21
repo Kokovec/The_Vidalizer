@@ -6,12 +6,24 @@ C++20 project, built with CMake + MSYS2 MinGW-w64 (g++ 14.2, `C:\msys64\mingw64\
 ```
 cmake --preset mingw-debug
 cmake --build --preset mingw-debug
-build\debug\vidalizer.exe
+ctest --preset mingw-debug                      # unit tests
+build\debug\vidalizer.exe                       # GUI
+build\debug\vidalizer-cli.exe [--realtime] [--events N] file.ts   # text report
 ```
 Release: use the `mingw-release` preset (output in `build\release`).
 
 ## Layout
-- `src/` — sources (entry point `src/main.cpp`)
+- `src/core/`: the analysis engine (`vidalizer_core` static lib). It must not depend on UI code.
+  - `ts_framer`: byte stream → packets. Detects 188/204-byte packets; sync lock after 5 good sync bytes, sync loss after 2 bad.
+  - `ts_packet`: header and adaptation field parsing, including PCR.
+  - `section`: PSI section reassembly. `psi`: PAT/PMT parsing and CRC checks.
+  - `pcr_clock`: stream time from the first PCR PID, extrapolated between PCRs. Used to time files read faster than real time.
+  - `analyzer`: per-PID counters, bitrates, PSI state, TR 101 290 Priority 1 checks (1.1–1.6) and an event log. Single-threaded.
+  - `file_input`: file reading, with optional pacing at the PCR rate.
+- `src/ui/`: ImGui app. Not yet connected to the core.
+- `src/cli/`: `vidalizer-cli`, a headless report tool.
+- `tests/`: doctest unit tests. `ts_builder.h` builds synthetic streams (PAT, PMT, PCR, nulls) to inject faults into.
+- `src/main.cpp`: GUI entry point.
 - `CMakePresets.json` — configure/build presets (used by the VS Code CMake Tools extension)
 - `.vscode/launch.json` — gdb debug config
 
@@ -32,5 +44,12 @@ Streaming video analyzer with a GUI:
 - The exe statically links the MinGW runtime. Release builds use the Windows GUI subsystem (no console window).
 - The UI shell is in `src/ui/app.{h,cpp}`, with placeholder dock panels: Input, Overview, TR 101 290, PIDs, Bitrate. The docking layout is saved to `vidalizer_layout.ini` in the working directory.
 
+- TR 101 290 interpretation:
+  - CC: one duplicate packet is allowed; packets without payload, PID 0x1FFF, and packets with the discontinuity_indicator set are exempt. CC state resets after a sync loss.
+  - 1.3 and 1.5 use the PAT_error_2 and PMT_error_2 rules: a 0.5 s limit, wrong table_id on PID 0, and scrambling.
+  - 1.6 watches the elementary-stream and PCR PIDs listed in the PMTs, with a 5 s timeout by default.
+  - A timeout error repeats once per interval while the condition lasts. Sections with a bad CRC don't count as received; they're counted per PID for 2.2 later.
+- Tests: synthetic streams for unit tests. For checks on real captures, generate files with ffmpeg (`C:\ffmpeg\bin`), using `-f mpegts -muxrate`, with `-program` for MPTS.
+
 ## Status
-2026-11-20: The GUI shell builds and runs. No TS parsing or input code exists yet.
+2026-11-20: The core engine, file input, CLI and unit tests are done. Priority 1 checks pass on ffmpeg-made SPTS and MPTS files, and a damaged file gets the right errors. Next: connect the core to the GUI (analysis on a worker thread, results shown in the panels), then the network inputs and the Priority 2 and 3 checks.
