@@ -79,6 +79,8 @@ Streaming video analyzer with a GUI:
 - The exe statically links the MinGW runtime. Release builds use the Windows GUI subsystem (no console window).
 - GUI:
   - The docking layout is saved to `vidalizer_layout.ini` in the working directory. If none is saved, or on View → Reset layout, the default layout is built.
+    - The ini has a `[Vidalizer][Layout] Version=N` section. When the default layout changes (panels added or moved), bump `App::kLayoutVersion` so older saved layouts are rebuilt once.
+    - A panel with no saved place docks beside a related one (`dockNewWindows()`, list `kPlaces`) instead of floating; add new panels there.
   - A file can be opened by passing it as a command-line argument (`vidalizer.exe file.ts`), dropping it on the window, using File → Open (Ctrl+O), or typing its path in the Input panel.
   - The initial window size is limited to 90% of the usable display area.
   - Video window: the packet tap starts the decoder on the first video PID of the PMTs on the analysis thread (so a file read in milliseconds still shows video); the panel can pick another PID. Pictures go to an `SDL_PIXELFORMAT_IYUV` texture with a BT.601/709 limited/full colourspace, so the GPU converts. No A/V sync or audio: it shows the newest decoded picture. A red border marks a picture the decoder concealed errors in. Files read at full speed show only some pictures; real-time pacing plays them.

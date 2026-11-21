@@ -12,6 +12,7 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <cstring>
 
 namespace vid::ui {
 
@@ -95,6 +96,24 @@ bool App::init()
     io.ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard;
     io.ConfigFlags |= ImGuiConfigFlags_DockingEnable;
     io.IniFilename = "vidalizer_layout.ini";
+    // Our own ini section, "[Vidalizer][Layout] Version=N", so a layout saved before
+    // panels were added or moved is rebuilt once. Registered before the ini loads
+    // (on the first frame).
+    ImGuiSettingsHandler layoutHandler;
+    layoutHandler.TypeName = "Vidalizer";
+    layoutHandler.TypeHash = ImHashStr("Vidalizer");
+    layoutHandler.UserData = this;
+    layoutHandler.ReadOpenFn = [](ImGuiContext*, ImGuiSettingsHandler*, const char* name) -> void* {
+        return std::strcmp(name, "Layout") == 0 ? reinterpret_cast<void*>(1) : nullptr;
+    };
+    layoutHandler.ReadLineFn = [](ImGuiContext*, ImGuiSettingsHandler* h, void*, const char* line) {
+        int version = 0;
+        if (std::sscanf(line, "Version=%d", &version) == 1) static_cast<App*>(h->UserData)->savedLayoutVersion_ = version;
+    };
+    layoutHandler.WriteAllFn = [](ImGuiContext*, ImGuiSettingsHandler* h, ImGuiTextBuffer* out) {
+        out->appendf("[%s][Layout]\nVersion=%d\n\n", h->TypeName, static_cast<App*>(h->UserData)->savedLayoutVersion_);
+    };
+    ImGui::AddSettingsHandler(&layoutHandler);
 
     ImGui::StyleColorsDark();
     ImGuiStyle& style = ImGui::GetStyle();
@@ -479,9 +498,18 @@ void App::drawFrame()
     drawMenuBar();
     const ImGuiID dockspace = ImGui::DockSpaceOverViewport();
     if (!layoutChecked_ || resetLayout_) {
-        // Build the default layout on first run (no saved layout) or on request.
+        // Build the default layout on first run (no saved layout), when the saved one
+        // predates the current set of panels, or on request.
         ImGuiDockNode* node = ImGui::DockBuilderGetNode(dockspace);
-        if (resetLayout_ || !node || !node->IsSplitNode()) buildDefaultLayout(dockspace);
+        const bool outdated = node && node->IsSplitNode() && savedLayoutVersion_ < kLayoutVersion;
+        if (outdated)
+            uiLog()->info("Saved layout is version {}, current is {}: rebuilding the default layout",
+                          savedLayoutVersion_, kLayoutVersion);
+        if (resetLayout_ || outdated || !node || !node->IsSplitNode())
+            buildDefaultLayout(dockspace);
+        else
+            dockNewWindows();
+        savedLayoutVersion_ = kLayoutVersion; // written to the ini from now on
         layoutChecked_ = true;
         resetLayout_ = false;
     }
@@ -506,6 +534,28 @@ void App::drawFrame()
 //  |Overview +-----------------+----------------------+
 //  |         | Alarms/Captures | Bitrate / Log        |
 //  +---------+-----------------+----------------------+
+// A panel with no saved position (added since the layout was saved) docks as a tab
+// next to a related panel instead of opening as a floating window.
+void App::dockNewWindows()
+{
+    static const struct {
+        const char* window;
+        const char* besides;
+    } kPlaces[] = {
+        {"Video", "PIDs"},
+        {"Captures", "Alarms"},
+        {"PIDs", "TR 101 290"},
+        {"Log", "Bitrate"},
+    };
+    for (const auto& place : kPlaces) {
+        if (ImGui::FindWindowSettingsByID(ImHashStr(place.window))) continue; // it has a saved place
+        const ImGuiWindowSettings* ref = ImGui::FindWindowSettingsByID(ImHashStr(place.besides));
+        if (!ref || !ref->DockId) continue;
+        ImGui::DockBuilderDockWindow(place.window, ref->DockId);
+        uiLog()->debug("Docked new panel {} beside {}", place.window, place.besides);
+    }
+}
+
 void App::buildDefaultLayout(unsigned dockspaceId)
 {
     const ImGuiID root = dockspaceId;

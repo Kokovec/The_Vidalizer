@@ -40,6 +40,7 @@ private:
     void drawFrame();
     void drawMenuBar();
     void buildDefaultLayout(unsigned dockspaceId);
+    void dockNewWindows();
     void showOpenDialog();
     void pollSession();
     void startAnalysis();
@@ -74,6 +75,10 @@ private:
     bool running_ = true;
     bool layoutChecked_ = false;
     bool resetLayout_ = false;
+    // Bump when the default layout changes (panels added or moved), so saved
+    // layouts from before are rebuilt once. 1 = before versioning.
+    static constexpr int kLayoutVersion = 2;
+    int savedLayoutVersion_ = 1; // from the ini's [Vidalizer][Layout] section
     bool showImGuiDemo_ = false;
     bool showImPlotDemo_ = false;
 
