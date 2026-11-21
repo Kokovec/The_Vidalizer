@@ -1,6 +1,55 @@
 #include "core/describe.h"
 
+#include <format>
+
 namespace vid::core {
+
+namespace {
+
+// data_broadcast_id (ETSI TS 101 162), from a data_broadcast_id_descriptor in the PMT.
+const char* dataBroadcastName(std::uint16_t id)
+{
+    switch (id) {
+    case 0x0001: return "Data pipe";
+    case 0x0002: return "Asynchronous data stream";
+    case 0x0003: return "Synchronous data stream";
+    case 0x0004: return "Synchronised data stream";
+    case 0x0005: return "MPE";
+    case 0x0006: return "DSM-CC data carousel";
+    case 0x0007: return "DSM-CC object carousel";
+    case 0x0008: return "DVB ATM";
+    case 0x0009: return "Higher protocols (async)";
+    case 0x000A: return "System software update";
+    case 0x000B: return "IP/MAC notification (INT)";
+    case 0x00F0: return "MHP object carousel";
+    case 0x00F1: return "MHP multiprotocol encapsulation";
+    default: return nullptr;
+    }
+}
+
+std::optional<std::uint16_t> dataBroadcastId(const std::vector<std::uint8_t>& d)
+{
+    for (std::size_t i = 0; i + 2 <= d.size();) {
+        const std::size_t len = d[i + 1];
+        if (i + 2 + len > d.size()) break;
+        if (d[i] == 0x66 && len >= 2) return static_cast<std::uint16_t>((d[i + 2] << 8) | d[i + 3]);
+        i += 2 + len;
+    }
+    return std::nullopt;
+}
+
+std::string describeStream(const ElementaryStream& es)
+{
+    std::string name = streamTypeName(es.streamType);
+    if (es.streamType >= 0x80) name += std::format(" 0x{:02X}", es.streamType);
+    if (const auto id = dataBroadcastId(es.descriptors)) {
+        const char* what = dataBroadcastName(*id);
+        return what ? std::format("{} ({})", what, name) : std::format("data broadcast 0x{:04X} ({})", *id, name);
+    }
+    return name;
+}
+
+} // namespace
 
 std::string describePid(Pid pid, const std::map<std::uint16_t, ProgramInfo>& programs, std::optional<Pid> networkPid)
 {
@@ -11,15 +60,24 @@ std::string describePid(Pid pid, const std::map<std::uint16_t, ProgramInfo>& pro
         if (prog.pmtPid == pid) return "PMT " + std::to_string(num);
         if (!prog.pmt) continue;
         for (const auto& es : prog.pmt->streams)
-            if (es.pid == pid) return std::string(streamTypeName(es.streamType)) + " (prog " + std::to_string(num) + ")";
+            if (es.pid == pid) return describeStream(es) + " (prog " + std::to_string(num) + ")";
         if (prog.pmt->pcrPid == pid) return "PCR (prog " + std::to_string(num) + ")";
     }
-    switch (pid) { // well-known DVB SI PIDs (not parsed yet)
+    switch (pid) { // reserved DVB SI PIDs (EN 300 468)
     case 0x0001: return "CAT";
+    case 0x0002: return "TSDT";
     case 0x0010: return "NIT (DVB)";
     case 0x0011: return "SDT/BAT (DVB)";
     case 0x0012: return "EIT (DVB)";
+    case 0x0013: return "RST (DVB)";
     case 0x0014: return "TDT/TOT (DVB)";
+    case 0x0015: return "Network synchronization (DVB)";
+    case 0x0016: return "RNT (DVB)";
+    case 0x001C: return "Inband signalling (DVB)";
+    case 0x001D: return "Measurement (DVB)";
+    case 0x001E: return "DIT (DVB)";
+    case 0x001F: return "SIT (DVB)";
+    case 0x1FFB: return "ATSC PSIP";
     default: return "";
     }
 }

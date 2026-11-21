@@ -18,7 +18,8 @@ public:
 
 // Splits a raw byte stream into TS packets (188- or 204-byte), using the TR 101 290
 // sync hysteresis: lock after 5 consecutive sync bytes, lose lock after 2 consecutive
-// corrupted ones. A packet with a bad sync byte is dropped.
+// corrupted ones. A packet with a single bad sync byte while locked is still
+// delivered (only its first byte is damaged); packets are dropped only once sync is lost.
 class TsFramer {
 public:
     static constexpr int kAcquireCount = 5;

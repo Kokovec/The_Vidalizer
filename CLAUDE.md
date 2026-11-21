@@ -11,7 +11,7 @@ build\debug\vidalizer.exe [file.ts | udp://... | srt://...]  # GUI
 build\debug\vidalizer-cli.exe [options] file.ts | udp://[src@]addr:port[?iface=IP&encap=auto|udp|rtp] | rtp://... | srt://...
 #   srt://host:port (caller) | srt://[bind_ip]:port (listener)
 #     [?mode=caller|listener&streamid=&passphrase=&pbkeylen=16|24|32&latency=MS&adapter=IP&timeout=MS]
-#   options: --realtime --duration S --log alarms.jsonl --capture DIR --no-p3 --quiet --events N --interfaces -v|-vv --diag-log FILE
+#   options: --realtime --bitrate BPS --duration S --log alarms.jsonl --capture DIR --no-p3 --quiet --events N --interfaces -v|-vv --diag-log FILE
 ```
 Release: use the `mingw-release` preset (output in `build\release`).
 The first build of each preset also builds FFmpeg (a few minutes); it needs MSYS2's `make`, `nasm` (`mingw-w64-x86_64-nasm`) and `diffutils`.
@@ -24,6 +24,7 @@ The first build of each preset also builds FFmpeg (a few minutes); it needs MSYS
   - `pcr_clock`: stream time from the first PCR PID, extrapolated between PCRs from the last interval's packet rate. Used to time files read faster than real time. The extrapolation stops where the next PCR is due (one interval on), because in VBR streams (ffmpeg's default) the rate swings 50x between intervals and once ran the clock ahead into false PAT/PMT errors. If the PCR is over 1 s overdue (`kLatePcr`) the clock runs on, so a stopped PCR still lets timeouts fire.
   - `analyzer`: per-PID counters, bitrates, PSI state, TR 101 290 Priority 1 (1.1–1.6), 2 (2.1–2.6) and 3 (3.1, 3.2, 3.4a, 3.5–3.8) checks and an event log. Single-threaded. `PidStats` also holds PCR stats (max interval, accuracy, constant-rate flag).
   - `file_input`: file reading, with optional pacing at the PCR rate.
+  - `file_probe`: scans the start of a file (up to 64 MB) before analysis: PCR present? TDT/TOT UTC times. `chooseFileTimeBase()` picks the clock: a given bitrate, else PCR, else `ClockSource::PacketRate` at the packet rate between the first and last TDT/TOT (>= 5 s apart; 1 s resolution), else none (stream time stays 0, reported as "none"). Data-only streams (MPE, carousels) often have no PCR.
   - `udp_input`: UDP/RTP input (IPv4) using Winsock, with POSIX branches kept. It provides:
     - URL parsing
     - unicast, multicast and SSM (IP_ADD_SOURCE_MEMBERSHIP) joins on a chosen interface
@@ -43,7 +44,7 @@ The first build of each preset also builds FFmpeg (a few minutes); it needs MSYS
   - `capture`: `ErrorCapture` keeps a ring of recent packets and, on each alarm raised, writes a .ts clip from 2 s before to 2 s after (`CaptureOptions`). Alarms raised during a clip join it. The clip starts at the last video key frame (random_access_indicator on a video PID, via `setVideoPidFilter`) up to 8 s before the pre-roll, so its video decodes. `advance()` ends a clip when a live input stalls; `finish()` writes a partial clip at end of input. At most 100 clips per session. The same alarm (indicator + PID) isn't captured again within `sameAlarmHoldOff` (60 s of stream time; joining a clip counts as captured), so a recurring fault (e.g. PAT every 0.6 s) doesn't use up the clips; skipped raises are counted (`heldOff()`), logged once per alarm.
   - `alarm_log`: writes alarm transitions to a JSON-lines file, one object per line, flushed after each line.
   - `log.h`: `coreLog()` returns the spdlog "core" logger. Log notable events only, never per packet.
-  - `describe`: `describePid()`, a short label for a PID ("PMT 1", "H.264/AVC (prog 1)").
+  - `describe`: `describePid()`, a short label for a PID ("PMT 1", "H.264/AVC (prog 1)"); data streams are named from the PMT's data_broadcast_id_descriptor ("MPE (User private 0x90)"); reserved DVB PIDs 0x0002-0x001F by name.
 - `src/video/` (`vidalizer_video` lib, FFmpeg, no UI code):
   - `video_decoder`: `VideoDecoder` decodes one PID (MPEG-1/2, H.264, HEVC) on its own thread: PES reassembly, `av_parser`, frame-threaded decoding, conversion to 8-bit 4:2:0 when needed. `pushPacket()` is cheap (queue, 32 MB; on overflow it drops the backlog and resyncs). Only the newest `Picture` is kept (`takePicture()`). `endOfStream()` drains the last pictures (frame threading holds several); it drops the last, unterminated PES, which may be cut mid-frame (capture clips are), rather than show a half picture as damaged. FFmpeg's log goes to the core logger at debug, at most 10 lines/s.
 - `src/app/` (`vidalizer_app` lib, no UI code):
@@ -89,6 +90,8 @@ Streaming video analyzer with a GUI:
   - Video window: the packet tap starts the decoder on the first video PID of the PMTs on the analysis thread (so a file read in milliseconds still shows video); the panel can pick another PID. Pictures go to an `SDL_PIXELFORMAT_IYUV` texture with a BT.601/709 limited/full colourspace, so the GPU converts. No A/V sync or audio: it shows the newest decoded picture. A red border marks a picture the decoder concealed errors in. Files read at full speed show only some pictures; real-time pacing plays them.
   - Captures panel: on/off (applies to the next analysis), folder (default `%LOCALAPPDATA%\The_Vidalizer\captures`), list of clips with Play (analyzes the clip in real time, with capture off for that run). Clips whose files are deleted or moved outside the app drop off the list (checked once a second). A file inside the captures folder is never captured from, however it's opened (`isInCaptureDir`). Run again of a file whose clips already went to the current captures folder doesn't capture again (`LastRun::capturedInto`); a live input is captured again (new content). The panel says why a run isn't capturing and how many repeats were skipped. Session polling continues while the window is minimized.
   - Paths from SDL and ImGui are UTF-8, so convert them with `pathFromUtf8`; never pass them to `std::filesystem::path(std::string)`.
+
+- Time base: files use PCR; without PCR, the TDT/TOT-derived packet rate (`file_probe`), or `--bitrate`. Network inputs use arrival time. The Session snapshot and CLI report say which (`Snapshot::timeBase`); the GUI shows it in Overview (amber when there is none).
 
 - Network inputs:
   - They use `ClockSource::Arrival`, measured from when receiving started. On idle, `Analyzer::advance()` keeps the timeouts and bitrates running, so a stream that stops raises PAT/PMT/PID alarms.

@@ -132,8 +132,13 @@ inline Bytes makeEitPf(std::uint16_t serviceId, std::uint16_t tsid, std::uint16_
                           static_cast<std::uint8_t>(tsid >> 8), static_cast<std::uint8_t>(tsid),
                           static_cast<std::uint8_t>(onid >> 8), static_cast<std::uint8_t>(onid), lastSection, tableId});
 }
-// TDT: short section, no CRC. 2026-11-21 12:00:00 UTC.
-inline Bytes makeTdt() { return {0x70, 0x70, 0x05, 0xEB, 0x6A, 0x12, 0x00, 0x00}; }
+// TDT: short section, no CRC. 2023-11-18 (MJD 60266) 12:00:00 UTC plus `seconds` (< 12 h).
+inline Bytes makeTdt(int seconds = 0)
+{
+    auto bcd = [](int v) { return static_cast<std::uint8_t>(((v / 10) << 4) | (v % 10)); };
+    const int t = 12 * 3600 + seconds;
+    return {0x70, 0x70, 0x05, 0xEB, 0x6A, bcd(t / 3600), bcd((t / 60) % 60), bcd(t % 60)};
+}
 
 // Tracks continuity counters and splits sections into packets.
 class Packetizer {
@@ -227,7 +232,7 @@ inline std::vector<Packet> makeStream(const StreamSpec& spec)
                 pk.section(out, 0x0012, makeEitPf(sid, spec.tsid, StreamSpec::kNetworkId, 1));
             }
         }
-        if (spec.dvbSi && t % spec.tdtIntervalMs == 0) pk.section(out, 0x0014, makeTdt());
+        if (spec.dvbSi && t % spec.tdtIntervalMs == 0) pk.section(out, 0x0014, makeTdt(t / 1000));
         const bool pesStart = t % kPesEveryMs == 0;
         const std::uint64_t pts = static_cast<std::uint64_t>(t) * 90; // 90 kHz
         for (const auto& p : spec.programs) {

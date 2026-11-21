@@ -1,6 +1,10 @@
 #include "app/session.h"
 
+#include "core/file_probe.h"
+
 #include <spdlog/spdlog.h>
+
+#include <format>
 
 namespace vid::app {
 
@@ -41,7 +45,22 @@ bool Session::startFile(const std::filesystem::path& path, const core::FileRunOp
         state_ = SessionState::Failed;
         return false;
     }
-    prepare(utf8(path), input->size(), analyzerOptions);
+    // Time base: PCR, or (files without PCR) a packet rate from the TDT/TOT.
+    core::AnalyzerOptions ao = analyzerOptions;
+    std::string timeBase = "PCR";
+    if (ao.clock == core::ClockSource::Pcr) {
+        const auto tb = core::chooseFileTimeBase(path);
+        ao.clock = tb.clock;
+        ao.packetRate = tb.packetRate;
+        timeBase = tb.description;
+    } else if (ao.clock == core::ClockSource::PacketRate) {
+        timeBase = std::format("given rate: {:.0f} packets/s", ao.packetRate);
+    }
+    prepare(utf8(path), input->size(), ao);
+    {
+        std::lock_guard lock(mutex_);
+        timeBase_ = timeBase;
+    }
 
     stop_ = false;
     state_ = SessionState::Running;
@@ -61,6 +80,10 @@ bool Session::startUdp(const core::UdpEndpoint& endpoint, core::AnalyzerOptions 
     }
     analyzerOptions.clock = core::ClockSource::Arrival; // live input: time is when packets arrive
     prepare(core::toUrl(endpoint), 0, analyzerOptions);
+    {
+        std::lock_guard lock(mutex_);
+        timeBase_ = "packet arrival time";
+    }
     {
         std::lock_guard lock(mutex_);
         network_ = core::UdpStats{};
@@ -85,6 +108,10 @@ bool Session::startSrt(const core::SrtEndpoint& endpoint, core::AnalyzerOptions 
     }
     analyzerOptions.clock = core::ClockSource::Arrival;
     prepare(core::toUrl(endpoint), 0, analyzerOptions);
+    {
+        std::lock_guard lock(mutex_);
+        timeBase_ = "packet arrival time";
+    }
     {
         std::lock_guard lock(mutex_);
         srt_ = core::SrtStats{};
@@ -294,6 +321,7 @@ Snapshot Session::snapshot() const
     s.networkPid = a.networkPid();
     for (std::size_t i = 0; i < core::kIndicatorCount; ++i) s.indicators[i] = a.indicator(static_cast<core::Indicator>(i));
     s.priority3 = a.options().priority3;
+    s.timeBase = timeBase_;
     s.activeAlarms = a.activeAlarms();
     s.pids = a.pids();
     s.programs = a.programs();

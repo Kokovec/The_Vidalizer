@@ -456,7 +456,18 @@ void App::drawOverviewPanel()
             row("Average", formatBitrate(static_cast<double>(snap_.totalPackets) * 188 * 8 / seconds(snap_.now)));
         row("Duration", formatTime(snap_.now));
         row("Packets", std::to_string(snap_.totalPackets));
-        row("Clock PID", pidText(snap_.clockPid));
+        ImGui::TableNextRow();
+        ImGui::TableNextColumn();
+        ImGui::TextDisabled("Time base");
+        ImGui::TableNextColumn();
+        const bool noTiming = snap_.timeBase.starts_with("none");
+        ImGui::PushTextWrapPos(0.0f);
+        ImGui::TextColored(noTiming ? kAmber : ImGui::GetStyleColorVec4(ImGuiCol_Text), "%s", snap_.timeBase.c_str());
+        ImGui::PopTextWrapPos();
+        ImGui::SetItemTooltip("Where stream time comes from. Files use their PCR; without one, the packet rate\n"
+                              "between the first and last TDT/TOT (UTC, 1 s resolution). Network inputs use\n"
+                              "packet arrival time. Without any, timing checks and bitrates are off.");
+        if (snap_.clockPid) row("Clock PID", pidText(snap_.clockPid));
         if (snap_.networkPid) row("Network PID", pidText(snap_.networkPid));
         if (snap_.bytesSkipped) row("Bytes skipped", std::to_string(snap_.bytesSkipped));
         ImGui::EndTable();

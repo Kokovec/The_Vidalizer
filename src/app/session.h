@@ -44,6 +44,7 @@ struct Snapshot {
 
     std::array<core::IndicatorStats, core::kIndicatorCount> indicators{};
     bool priority3 = true; // the analysis checks DVB SI (TR 101 290 Priority 3)
+    std::string timeBase;  // what stream time comes from: "PCR", "packet arrival time", an estimate
     std::vector<core::ActiveAlarm> activeAlarms;
     std::map<core::Pid, core::PidStats> pids;
     std::map<std::uint16_t, core::ProgramInfo> programs;
@@ -120,6 +121,7 @@ private:
     std::uint64_t bytesRead_ = 0;
     std::optional<core::UdpStats> network_;
     std::optional<core::SrtStats> srt_;
+    std::string timeBase_;
     std::deque<core::AlarmEvent> pendingAlarms_;
     std::deque<BitrateSample> pendingSamples_;
     std::optional<core::CaptureOptions> captureOptions_;

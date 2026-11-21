@@ -110,9 +110,17 @@ void Analyzer::onPacket(std::span<const std::uint8_t> raw)
     const TsPacket p = parsePacket(raw);
     ++totalPackets_;
 
-    now_ = options_.clock == ClockSource::Pcr
-               ? pcrClock_.onPacket(p.pid, p.malformed ? std::nullopt : p.af.pcr, p.af.discontinuity)
-               : arrival_;
+    switch (options_.clock) {
+    case ClockSource::Pcr:
+        now_ = pcrClock_.onPacket(p.pid, p.malformed ? std::nullopt : p.af.pcr, p.af.discontinuity);
+        break;
+    case ClockSource::Arrival: now_ = arrival_; break;
+    case ClockSource::PacketRate:
+        now_ = options_.packetRate > 0
+                   ? Time{static_cast<std::int64_t>(static_cast<double>(totalPackets_ - 1) * 1e9 / options_.packetRate)}
+                   : Time{0};
+        break;
+    }
     if (!clockLogged_ && options_.clock == ClockSource::Pcr && pcrClock_.pid()) {
         clockLogged_ = true;
         coreLog()->debug("Stream clock follows PCR on PID {:#06x}", *pcrClock_.pid());

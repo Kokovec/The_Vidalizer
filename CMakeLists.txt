@@ -162,6 +162,7 @@ add_library(vidalizer_core STATIC
   src/core/crc32.cpp
   src/core/describe.cpp
   src/core/file_input.cpp
+  src/core/file_probe.cpp
   src/core/pcr_clock.cpp
   src/core/psi.cpp
   src/core/section.cpp
@@ -251,6 +252,7 @@ if(VIDALIZER_BUILD_TESTS)
     tests/test_priority3.cpp
     tests/test_session.cpp
     tests/test_srt.cpp
+    tests/test_timebase.cpp
     tests/test_tr101290.cpp
     tests/test_udp.cpp
     tests/test_video.cpp

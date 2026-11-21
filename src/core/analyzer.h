@@ -20,12 +20,14 @@ namespace vid::core {
 using namespace std::chrono_literals;
 
 enum class ClockSource {
-    Pcr,     // stream time from PCR (files read faster than real time)
-    Arrival, // timestamps passed to feed() (live network inputs)
+    Pcr,        // stream time from PCR (files read faster than real time)
+    Arrival,    // timestamps passed to feed() (live network inputs)
+    PacketRate, // packet position / packetRate: files without PCR (rate from TDT/TOT, or given)
 };
 
 struct AnalyzerOptions {
     ClockSource clock = ClockSource::Pcr;
+    double packetRate = 0.0; // packets per second, for ClockSource::PacketRate
     Time patInterval = 500ms;  // 1.3: max gap between PAT sections
     Time pmtInterval = 500ms;  // 1.5: max gap between PMT sections on each PMT PID
     Time pidTimeout = 5s;      // 1.6: "user specified period" for referenced PIDs

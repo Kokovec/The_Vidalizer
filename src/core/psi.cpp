@@ -122,7 +122,7 @@ const char* streamTypeName(std::uint8_t t)
     case 0x81: return "AC-3";
     case 0x86: return "SCTE-35";
     case 0x87: return "E-AC-3";
-    default: return "Unknown";
+    default: return t >= 0x80 ? "User private" : "Reserved";
     }
 }
 

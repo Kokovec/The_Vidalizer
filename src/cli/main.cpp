@@ -5,6 +5,7 @@
 #include "core/capture.h"
 #include "core/describe.h"
 #include "core/file_input.h"
+#include "core/file_probe.h"
 #include "core/srt_input.h"
 #include "core/udp_input.h"
 
@@ -43,6 +44,8 @@ void usage()
               "      e.g. srt://10.0.0.5:9000?streamid=live/feed1   srt://:9000?passphrase=0123456789\n"
               "  Options\n"
               "    --realtime        files: pace reading at the stream's PCR rate\n"
+              "    --bitrate BPS     files: time from packet position at this bitrate (bit/s) instead of PCR;\n"
+              "                      without it, files with no PCR use the rate between their TDT/TOT\n"
               "    --duration S      stop after S seconds (network inputs run until Ctrl+C otherwise)\n"
               "    --log FILE        append alarm raise/clear events to FILE as JSON lines\n"
               "    --no-p3           skip TR 101 290 Priority 3 (DVB SI: NIT/SDT/EIT/TDT); for non-DVB streams\n"
@@ -119,9 +122,10 @@ void printAlarm(const AlarmEvent& e)
     std::fflush(stdout);
 }
 
-void printReport(const Analyzer& a, std::size_t maxEvents)
+void printReport(const Analyzer& a, std::size_t maxEvents, const std::string& timeBase)
 {
     std::printf("Packet size   : %zu\n", a.packetSize());
+    std::printf("Time base     : %s\n", timeBase.c_str());
     std::printf("Packets       : %llu\n", static_cast<unsigned long long>(a.totalPackets()));
     std::printf("Duration      : %.3f s (stream time)\n", seconds(a.now()));
     if (a.now() > Time{0})
@@ -217,6 +221,7 @@ int main(int argc, char** argv)
     const char* logPath = nullptr;
     const char* captureDir = nullptr;
     bool noP3 = false;
+    std::optional<double> bitrate;
     const char* path = nullptr;
     vid::logging::Options logOptions;
     logOptions.consoleLevel = spdlog::level::warn;
@@ -235,6 +240,8 @@ int main(int argc, char** argv)
             quiet = true;
         } else if (arg == "--log" && i + 1 < argc) {
             logPath = argv[++i];
+        } else if (arg == "--bitrate" && i + 1 < argc) {
+            bitrate = std::strtod(argv[++i], nullptr);
         } else if (arg == "--no-p3") {
             noP3 = true;
         } else if (arg == "--capture" && i + 1 < argc) {
@@ -292,7 +299,18 @@ int main(int argc, char** argv)
     }
 
     AnalyzerOptions analyzerOptions;
-    if (network) analyzerOptions.clock = ClockSource::Arrival;
+    std::string timeBase = "packet arrival time";
+    if (network) {
+        analyzerOptions.clock = ClockSource::Arrival;
+    } else {
+        const FileTimeBase tb = chooseFileTimeBase(std::filesystem::path(path), bitrate);
+        analyzerOptions.clock = tb.clock;
+        analyzerOptions.packetRate = tb.packetRate;
+        timeBase = tb.description;
+        if (!tb.timingAvailable)
+            std::fprintf(stderr, "No PCR or TDT/TOT: stream time can't be measured, so timing checks and bitrates\n"
+                                 "are off. Give the bitrate with --bitrate BPS.\n");
+    }
     analyzerOptions.priority3 = !noP3;
     Analyzer analyzer(analyzerOptions);
     std::optional<ErrorCapture> capture;
@@ -392,7 +410,7 @@ int main(int argc, char** argv)
     if (!quiet) std::puts("");
     if (netStats) printNetwork(*netStats);
     if (srtStats) printSrt(*srtStats);
-    printReport(analyzer, maxEvents);
+    printReport(analyzer, maxEvents, timeBase);
     vid::logging::shutdown();
     return 0;
 }
