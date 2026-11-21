@@ -82,9 +82,21 @@ void ErrorCapture::onPacket(std::span<const std::uint8_t> packet, Pid pid, Time 
 void ErrorCapture::onAlarm(const AlarmEvent& e)
 {
     if (e.transition != AlarmTransition::Raised) return;
+    const auto key = std::make_pair(e.indicator, e.pid ? int{*e.pid} : -1);
     if (clip_) { // already recording: this error is in the clip too
         clip_->alarms.push_back(e);
+        lastCaptured_[key] = e.time;
         return;
+    }
+    if (options_.sameAlarmHoldOff > Time{0}) {
+        const auto it = lastCaptured_.find(key);
+        if (it != lastCaptured_.end() && e.time - it->second < options_.sameAlarmHoldOff) {
+            ++heldOff_;
+            if (heldOffLogged_.insert(key).second) // once per alarm; the rest are only counted
+                coreLog()->debug("Error capture: not capturing {} {} again within {:.0f} s (repeats are counted)",
+                                 info(e.indicator).id, info(e.indicator).name, seconds(options_.sameAlarmHoldOff));
+            return;
+        }
     }
     if (clipCount_ >= options_.maxClips) {
         if (!limitLogged_) {
@@ -101,10 +113,13 @@ void ErrorCapture::onAlarm(const AlarmEvent& e)
     clip.alarms.push_back(e);
     clip.path = options_.directory / captureFileName(e, clipCount_ + 1);
     clip_ = std::move(clip);
+    lastCaptured_[key] = e.time;
     clipEnd_ = e.time + options_.postRoll;
     ++clipCount_;
+    // Near the start of the input there may be less than the pre-roll to keep.
+    const Time available = std::max(clipFrom_, ring_.empty() ? e.time : ring_.front().time);
     coreLog()->debug("Error capture: recording {} ({:.1f} s before{}, {} s after)", utf8(clip_->path.filename()),
-                     seconds(e.time - clipFrom_), clip_->startsAtKeyFrame ? " from a key frame" : "",
+                     seconds(e.time - available), clip_->startsAtKeyFrame ? " from a key frame" : "",
                      seconds(options_.postRoll));
 }
 

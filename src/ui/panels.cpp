@@ -854,16 +854,24 @@ void App::drawCapturesPanel()
     ImGui::SetItemTooltip("When an alarm is raised, save the TS from 2 s before to 2 s after it as a .ts clip.\n"
                           "The clip starts at the last video key frame before that (up to 8 s earlier) so the\n"
                           "video can be decoded. Other alarms during the clip go in the same clip.\n"
+                          "The same alarm on the same PID is captured at most once a minute.\n"
+                          "Running a file again doesn't capture it again into the same folder.\n"
                           "Applies to the next analysis started.");
     ImGui::SameLine();
     if (!running)
         ImGui::TextDisabled("2 s before + 2 s after");
     else if (!snap_.captureEnabled)
-        ImGui::TextDisabled("off for this analysis");
+        ImGui::TextDisabled("not capturing: %s", captureOffReason_.empty() ? "off" : captureOffReason_.c_str());
     else if (snap_.captureRecording)
         ImGui::TextColored(kRed, "Recording a clip...");
     else
         ImGui::TextColored(kGreen, "Armed (%zu captured)", snap_.captureClips);
+    if (snap_.captureEnabled && snap_.captureHeldOff) {
+        ImGui::SameLine();
+        ImGui::TextDisabled("%llu repeats skipped", static_cast<unsigned long long>(snap_.captureHeldOff));
+        ImGui::SetItemTooltip("Raises of an alarm already captured less than 60 s (stream time) ago.\n"
+                              "They're still counted and listed as alarms; they just don't get their own clip.");
+    }
 
     ImGui::BeginDisabled(running);
     ImGui::SetNextItemWidth(-ImGui::CalcTextSize("Open").x - ImGui::GetStyle().ItemSpacing.x - ImGui::GetStyle().FramePadding.x * 2);

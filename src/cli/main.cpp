@@ -353,7 +353,17 @@ int main(int argc, char** argv)
         runFile(input, analyzer, runOptions, &g_stop);
     }
 
-    if (capture) capture->finish();
+    if (capture) {
+        capture->finish();
+        if (!quiet)
+            std::printf("Captured %zu clip%s in %s", capture->clipCount(), capture->clipCount() == 1 ? "" : "s",
+                        captureDir);
+        if (!quiet && capture->heldOff())
+            std::printf(" (%llu repeat%s of an alarm captured in the last %.0f s not captured)",
+                        static_cast<unsigned long long>(capture->heldOff()), capture->heldOff() == 1 ? "" : "s",
+                        seconds(capture->options().sameAlarmHoldOff));
+        if (!quiet) std::puts("");
+    }
     if (!quiet) std::puts("");
     if (netStats) printNetwork(*netStats);
     if (srtStats) printSrt(*srtStats);

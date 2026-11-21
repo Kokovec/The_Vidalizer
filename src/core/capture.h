@@ -12,6 +12,8 @@
 #include <deque>
 #include <filesystem>
 #include <functional>
+#include <map>
+#include <set>
 #include <optional>
 #include <span>
 #include <string>
@@ -26,6 +28,9 @@ struct CaptureOptions {
     Time preRoll = 2s;
     Time postRoll = 2s;
     std::size_t maxClips = 100;        // per session; later alarms are not captured
+    // The same alarm (indicator and PID) isn't captured again within this much
+    // stream time, so a recurring fault doesn't use up the clips. 0 = no hold-off.
+    Time sameAlarmHoldOff = 60s;
     // Start at the last video key frame (random_access_indicator on a video PID)
     // before the pre-roll, if there is one within `keyFrameLookback` before it.
     bool startAtKeyFrame = true;
@@ -70,6 +75,8 @@ public:
     const CaptureOptions& options() const { return options_; }
     bool recording() const { return clip_.has_value(); }
     std::size_t clipCount() const { return clipCount_; }
+    // Raises not captured because the same alarm was captured within the hold-off.
+    std::uint64_t heldOff() const { return heldOff_; }
     std::size_t bufferedPackets() const { return ring_.size(); }
 
 private:
@@ -91,6 +98,9 @@ private:
     Time clipEnd_{0};
     std::size_t clipCount_ = 0;
     bool limitLogged_ = false;
+    std::map<std::pair<Indicator, int>, Time> lastCaptured_; // (indicator, PID or -1) -> stream time
+    std::uint64_t heldOff_ = 0;
+    std::set<std::pair<Indicator, int>> heldOffLogged_;
 };
 
 // "20261121-110731-482_007_1.4-Continuity_count_error_PID0100.ts"

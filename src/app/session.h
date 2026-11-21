@@ -53,6 +53,7 @@ struct Snapshot {
     bool captureEnabled = false;
     bool captureRecording = false; // a clip is being recorded now
     std::size_t captureClips = 0;
+    std::uint64_t captureHeldOff = 0; // repeats of an alarm captured less than the hold-off ago
 };
 
 // One bitrate sample, taken once per second of stream time.

@@ -263,7 +263,12 @@ void App::runAgain()
     case SourceType::Srt: setSrtFields(run.srt); break;
     }
     suppressCaptureOnce_ = !run.capture; // a clip being played stays uncaptured
-    uiLog()->info("Running the last analysis again");
+    // A file's clips are the same every time: don't capture them again into the same
+    // folder. (A live input is different each time, so it's captured again.)
+    rerunNoCapture_ = run.type == SourceType::File && run.capture && captureEnabled_ && !run.capturedInto.empty() &&
+                      run.capturedInto == captureDir_;
+    uiLog()->info("Running the last analysis again{}",
+                  rerunNoCapture_ ? " (not capturing: its clips are already in the captures folder)" : "");
     startAnalysis();
 }
 
@@ -369,14 +374,25 @@ void App::startAnalysis()
 {
     std::string error;
     // Error capture applies to the analysis about to start.
-    bool capture = !suppressCaptureOnce_;
-    // A clip from the captures folder is never captured from again, however it was
-    // opened (Play, drag and drop, the path field): its alarms are why it exists.
-    if (capture && sourceType_ == SourceType::File && isInCaptureDir(pathBuf_)) {
-        capture = false;
+    // `allowed`: false for a clip (played, or anything in the captures folder: its
+    // alarms are why it exists). `capturing`: what this run actually does.
+    bool allowed = !suppressCaptureOnce_;
+    if (allowed && sourceType_ == SourceType::File && isInCaptureDir(pathBuf_)) {
+        allowed = false;
         uiLog()->info("Not capturing: the file is in the captures folder");
     }
-    if (captureEnabled_ && capture) {
+    const bool capturing = captureEnabled_ && allowed && !rerunNoCapture_;
+    // Where this source's clips are: kept through re-runs that skip capturing.
+    std::string capturedInto;
+    if (capturing)
+        capturedInto = captureDir_;
+    else if (rerunNoCapture_ && lastRun_)
+        capturedInto = lastRun_->capturedInto;
+    captureOffReason_ = capturing          ? ""
+                        : !captureEnabled_ ? "capture is off"
+                        : !allowed         ? "this is a captured clip"
+                                           : "re-run: this file's clips are already captured";
+    if (capturing) {
         core::CaptureOptions options;
         options.directory = pathFromUtf8(captureDir_);
         session_.setCapture(options);
@@ -384,6 +400,8 @@ void App::startAnalysis()
         session_.setCapture(std::nullopt);
     }
     suppressCaptureOnce_ = false;
+    rerunNoCapture_ = false;
+    const bool capture = allowed;
     // The video starts over with the new input (stop the old input first: its
     // thread could otherwise restart the decoder).
     session_.stop();
@@ -415,6 +433,7 @@ void App::startAnalysis()
             lastRun_->path = path;
             lastRun_->realtime = realtime_;
             lastRun_->capture = capture;
+            lastRun_->capturedInto = capturedInto;
         }
     } else if (sourceType_ == SourceType::Srt) {
         const core::SrtEndpoint fields = srtEndpointFromFields();

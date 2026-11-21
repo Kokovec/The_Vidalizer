@@ -108,6 +108,8 @@ private:
     bool captureEnabled_ = true;
     char captureDir_[1024] = {};
     bool suppressCaptureOnce_ = false; // playing a clip: don't capture clips of clips
+    bool rerunNoCapture_ = false;      // Run again of a file already captured into this folder
+    std::string captureOffReason_;     // why the current analysis isn't capturing
     std::vector<core::CaptureClip> clips_;
 
     // Analysis
@@ -123,7 +125,8 @@ private:
         bool realtime = false;
         core::UdpEndpoint udp;
         core::SrtEndpoint srt;
-        bool capture = true; // false for a clip being played
+        bool capture = true;      // capture allowed: false for a clip being played
+        std::string capturedInto; // captures folder its clips went to ("" if none)
     };
     std::optional<LastRun> lastRun_;
 

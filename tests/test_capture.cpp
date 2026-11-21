@@ -122,7 +122,9 @@ TEST_CASE("alarms during a clip join it; a later alarm starts another, cut short
     dropPacket(packets, 0x101, 2500); // within the first clip
     dropPacket(packets, 0x102, 5000); // 0x102's alarm cleared at ~3 s, so this raises again
 
-    const auto clips = runCapture(packets, {.directory = dir.path});
+    CaptureOptions o{.directory = dir.path};
+    o.sameAlarmHoldOff = Time{0}; // capture the repeat
+    const auto clips = runCapture(packets, o);
     REQUIRE(clips.size() == 2);
     CHECK(clips[0].alarms.size() == 2);
     CHECK(clips[0].alarms[1].pid == Pid{0x101});
@@ -190,13 +192,45 @@ TEST_CASE("a clip starts at the last video key frame before the pre-roll, within
     }
 }
 
+TEST_CASE("a recurring alarm is captured once per hold-off; other alarms still are")
+{
+    TempDir dir;
+    auto packets = spts(12000);
+    dropPacket(packets, 0x102, 1000);  // captured
+    dropPacket(packets, 0x102, 5000);  // same alarm 4 s later: held off
+    dropPacket(packets, 0x102, 8000);  // and again
+    dropPacket(packets, 0x101, 9000);  // a different PID: captured
+    dropPacket(packets, 0x102, 11500); // 10.5 s after the first: past a 10 s hold-off
+
+    Analyzer analyzer;
+    CaptureOptions o{.directory = dir.path};
+    o.sameAlarmHoldOff = 10s;
+    ErrorCapture capture(o);
+    std::vector<CaptureClip> clips;
+    capture.setClipCallback([&](const CaptureClip& c) { clips.push_back(c); });
+    analyzer.setPacketCallback([&](std::span<const std::uint8_t> p, Pid pid, Time t) { capture.onPacket(p, pid, t); });
+    analyzer.setAlarmCallback([&](const AlarmEvent& e) { capture.onAlarm(e); });
+    analyzer.feed(flatten(packets));
+    capture.finish();
+
+    REQUIRE(clips.size() == 3);
+    CHECK(clips[0].alarms.front().pid == Pid{0x102});
+    CHECK(clips[1].alarms.front().pid == Pid{0x101});
+    CHECK(clips[2].alarms.front().pid == Pid{0x102});
+    CHECK(sec(clips[2].triggerTime) == doctest::Approx(11.5).epsilon(0.01));
+    CHECK(capture.heldOff() == 2);
+    CHECK(analyzer.indicator(Indicator::ContinuityCountError).count == 5); // all still reported as errors
+}
+
 TEST_CASE("the clip limit stops further captures")
 {
     TempDir dir;
     auto packets = spts(6000);
     dropPacket(packets, 0x102, 1000);
     dropPacket(packets, 0x102, 5000);
-    const auto clips = runCapture(packets, {.directory = dir.path, .maxClips = 1});
+    CaptureOptions o{.directory = dir.path, .maxClips = 1};
+    o.sameAlarmHoldOff = Time{0};
+    const auto clips = runCapture(packets, o);
     CHECK(clips.size() == 1);
 }
 

@@ -278,6 +278,7 @@ Snapshot Session::snapshot() const
         s.captureEnabled = true;
         s.captureRecording = capture_->recording();
         s.captureClips = capture_->clipCount();
+        s.captureHeldOff = capture_->heldOff();
     }
     if (!analyzer_) return s;
 
