@@ -72,8 +72,9 @@ public:
     // A TS packet (188 bytes) from the input; packets of other PIDs are ignored.
     // Thread-safe and quick: the work happens on the decoder thread.
     void pushPacket(std::span<const std::uint8_t> packet, core::Pid pid);
-    // The input ended: decode the last PES and drain the pictures the decoder
-    // still holds (frame threading keeps several in flight).
+    // The input ended: drain the pictures the parser and decoder still hold (frame
+    // threading keeps several in flight). The last PES, unterminated, is dropped:
+    // it may be cut mid-frame.
     void endOfStream();
 
     // Moves the newest picture into `out` if there is one newer than the last

@@ -21,7 +21,7 @@ The first build of each preset also builds FFmpeg (a few minutes); it needs MSYS
   - `ts_framer`: byte stream → packets. Detects 188/204-byte packets; sync lock after 5 good sync bytes, sync loss after 2 bad.
   - `ts_packet`: header and adaptation field parsing, including PCR.
   - `section`: PSI section reassembly. `psi`: PAT/PMT parsing and CRC checks.
-  - `pcr_clock`: stream time from the first PCR PID, extrapolated between PCRs. Used to time files read faster than real time.
+  - `pcr_clock`: stream time from the first PCR PID, extrapolated between PCRs from the last interval's packet rate. Used to time files read faster than real time. The extrapolation stops where the next PCR is due (one interval on), because in VBR streams (ffmpeg's default) the rate swings 50x between intervals and once ran the clock ahead into false PAT/PMT errors. If the PCR is over 1 s overdue (`kLatePcr`) the clock runs on, so a stopped PCR still lets timeouts fire.
   - `analyzer`: per-PID counters, bitrates, PSI state, TR 101 290 Priority 1 checks (1.1–1.6) and an event log. Single-threaded.
   - `file_input`: file reading, with optional pacing at the PCR rate.
   - `udp_input`: UDP/RTP input (IPv4) using Winsock, with POSIX branches kept. It provides:
@@ -45,7 +45,7 @@ The first build of each preset also builds FFmpeg (a few minutes); it needs MSYS
   - `log.h`: `coreLog()` returns the spdlog "core" logger. Log notable events only, never per packet.
   - `describe`: `describePid()`, a short label for a PID ("PMT 1", "H.264/AVC (prog 1)").
 - `src/video/` (`vidalizer_video` lib, FFmpeg, no UI code):
-  - `video_decoder`: `VideoDecoder` decodes one PID (MPEG-1/2, H.264, HEVC) on its own thread: PES reassembly, `av_parser`, frame-threaded decoding, conversion to 8-bit 4:2:0 when needed. `pushPacket()` is cheap (queue, 32 MB; on overflow it drops the backlog and resyncs). Only the newest `Picture` is kept (`takePicture()`). `endOfStream()` drains the last pictures (frame threading holds several). FFmpeg's log goes to the core logger at debug, at most 10 lines/s.
+  - `video_decoder`: `VideoDecoder` decodes one PID (MPEG-1/2, H.264, HEVC) on its own thread: PES reassembly, `av_parser`, frame-threaded decoding, conversion to 8-bit 4:2:0 when needed. `pushPacket()` is cheap (queue, 32 MB; on overflow it drops the backlog and resyncs). Only the newest `Picture` is kept (`takePicture()`). `endOfStream()` drains the last pictures (frame threading holds several); it drops the last, unterminated PES, which may be cut mid-frame (capture clips are), rather than show a half picture as damaged. FFmpeg's log goes to the core logger at debug, at most 10 lines/s.
 - `src/app/` (`vidalizer_app` lib, no UI code):
   - `logging`: spdlog setup shared by the GUI and the CLI. It creates the `app` (default), `ui` and `core` loggers sharing these sinks: colored stderr, a rotating file (5 MB × 3) and an in-memory ring buffer for the GUI Log panel.
   - `session`: runs the input (`startFile`, `startUdp`, `startSrt`) and analyzer on a worker thread. `Snapshot::network` holds the `UdpStats` for UDP/RTP inputs, `Snapshot::srt` the `SrtStats`. A mutex guards the analyzer: the worker holds it per chunk; the UI takes a `Snapshot` copy and drains the queued alarm events, per-second `BitrateSample`s and `CaptureClip`s. `setCapture()` applies to the next start. `setPacketTap()` gets every packet with its PMT stream_type (a PID table rebuilt when `Analyzer::psiVersion()` changes); the GUI feeds the video decoder from it.

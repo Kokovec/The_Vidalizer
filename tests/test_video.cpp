@@ -99,9 +99,9 @@ TEST_CASE("VideoDecoder decodes H.264, MPEG-2 and 10-bit HEVC clips")
         REQUIRE(d.start(vs.pid, vs.streamType));
         CHECK(d.pid() == vs.pid);
         pushAll(d, ts);
-        d.endOfStream(); // decode the last PES and drain the frame-threading pipeline
+        d.endOfStream(); // drain the frame-threading pipeline; the last (unterminated) PES is dropped
 
-        const bool decoded = waitFor([&] { return d.stats().frames == 25; }, 10s);
+        const bool decoded = waitFor([&] { return d.stats().frames == 24; }, 10s);
         const DecoderStats s = d.stats();
         REQUIRE_MESSAGE(decoded, "frames ", s.frames, ", PES ", s.pesPackets, ", errors ", s.decodeErrors, " (",
                         s.lastError, ")");
@@ -114,7 +114,7 @@ TEST_CASE("VideoDecoder decodes H.264, MPEG-2 and 10-bit HEVC clips")
         CHECK(s.keyFrames >= 1);
         CHECK(s.decodeErrors == 0);
         CHECK(s.corruptFrames == 0);
-        CHECK(s.pesPackets == 25);
+        CHECK(s.pesPackets == 24); // of 25: the last one has no successor to end it
 
         Picture pic;
         REQUIRE(d.takePicture(pic));
@@ -160,6 +160,33 @@ TEST_CASE("VideoDecoder keeps going through damaged H.264")
     CHECK_MESSAGE(s.corruptFrames + s.decodeErrors > 0, "frames ", s.frames);
 }
 
+TEST_CASE("a clip cut in the middle of a picture doesn't end on a damaged picture")
+{
+    // Like an error-capture clip: the input stops partway through the last PES.
+    const auto ts = readClip("h264_320x180.ts");
+    const VideoStream vs = findVideo(ts);
+    std::size_t lastStart = 0; // the last video packet starting a PES
+    for (std::size_t i = 0; i + 188 <= ts.size(); i += 188)
+        if (pidOf(&ts[i]) == vs.pid && (ts[i + 1] & 0x40)) lastStart = i;
+    std::size_t cut = lastStart + 188; // keep that PES's first packet only
+    while (cut < ts.size() && pidOf(&ts[cut]) != vs.pid) cut += 188;
+    const std::vector<std::uint8_t> clipped(ts.begin(), ts.begin() + static_cast<std::ptrdiff_t>(cut));
+
+    VideoDecoder d;
+    REQUIRE(d.start(vs.pid, vs.streamType));
+    pushAll(d, clipped);
+    d.endOfStream();
+    REQUIRE(waitFor([&] { return d.stats().frames == 24; }, 10s));
+    std::this_thread::sleep_for(100ms); // nothing more should come
+    const DecoderStats s = d.stats();
+    CHECK(s.frames == 24);
+    CHECK(s.corruptFrames == 0);
+    CHECK(s.decodeErrors == 0);
+    Picture pic;
+    REQUIRE(d.takePicture(pic));
+    CHECK_FALSE(pic.corrupt);
+}
+
 TEST_CASE("packets of other PIDs are ignored, and restarting resets the counters")
 {
     const auto ts = readClip("h264_320x180.ts");
@@ -173,7 +200,7 @@ TEST_CASE("packets of other PIDs are ignored, and restarting resets the counters
     REQUIRE(d.start(vs.pid, vs.streamType));
     pushAll(d, ts);
     d.endOfStream();
-    REQUIRE(waitFor([&] { return d.stats().frames == 25; }, 10s));
+    REQUIRE(waitFor([&] { return d.stats().frames == 24; }, 10s));
     REQUIRE(d.start(vs.pid, vs.streamType)); // again: counters start over
     REQUIRE(waitFor([&] { return d.stats().frames == 0; }, 2s));
 }

@@ -139,3 +139,64 @@ TEST_CASE("PCR clock tracks a constant-bitrate stream")
     CHECK(std::chrono::duration<double>(a.now()).count() == doctest::Approx((11999 - 2) * 0.00025));
     CHECK(a.clockPid() == Pid{0x101});
 }
+
+namespace {
+// PAT, PMT and a PCR every 100 ms, then `counts[k]` video packets in interval k
+// (no PCR): a variable-bitrate stream like ffmpeg's default mpegts output. With
+// `pcrUntilMs`, PCRs stop after that time (the packets keep coming).
+std::vector<Packet> vbrStream(const std::vector<int>& counts, int intervals, int pcrUntilMs = 1 << 30)
+{
+    const ProgramSpec prog = defaultProgram();
+    const Bytes pat = makePat(1, 0, {{prog.number, prog.pmtPid}});
+    const Bytes pmt = makePmt(prog.number, 0, prog.pcrPid, prog.streams);
+    std::vector<Packet> out;
+    Packetizer pk;
+    for (int k = 0; k < intervals; ++k) {
+        pk.section(out, kPatPid, pat);
+        pk.section(out, prog.pmtPid, pmt);
+        const std::uint64_t pcr = 2'700'000ull * static_cast<std::uint64_t>(k); // 100 ms
+        if (k * 100 <= pcrUntilMs)
+            out.push_back(makePacket(prog.pcrPid, pk.nextCc(prog.pcrPid), Bytes(176, 0xAA), {.pcr = pcr}));
+        for (int i = 0; i < counts[static_cast<std::size_t>(k) % counts.size()]; ++i)
+            out.push_back(makePacket(prog.pcrPid, pk.nextCc(prog.pcrPid), Bytes(184, 0xAA)));
+        out.push_back(makePacket(prog.streams[1].second, pk.nextCc(prog.streams[1].second), Bytes(184, 0xAA)));
+    }
+    return out;
+}
+} // namespace
+
+TEST_CASE("PCR clock: a variable-bitrate stream doesn't run the clock ahead")
+{
+    // Packets per 100 ms in a real ffmpeg file whose PATs were flagged late: 273, 190,
+    // 68, 88, 42, 13, 5, 26, 19, 63, ... (less the 4 PAT/PMT/PCR/audio packets here).
+    const std::vector<int> counts = {269, 186, 64, 84, 38, 9, 1, 22, 15, 59, 54, 55, 62, 66, 114, 114, 118};
+    Analyzer a;
+    std::vector<AlarmEvent> alarms;
+    a.setAlarmCallback([&](const AlarmEvent& e) { alarms.push_back(e); });
+    Time last{0};
+    bool monotonic = true;
+    a.setPacketCallback([&](std::span<const std::uint8_t>, Pid, Time t) {
+        monotonic = monotonic && t >= last;
+        last = t;
+    });
+    a.feed(flatten(vbrStream(counts, 50))); // 5 s
+    CHECK(alarms.empty());
+    CHECK(a.indicator(Indicator::PatError).count == 0);
+    CHECK(a.indicator(Indicator::PmtError).count == 0);
+    CHECK(monotonic);
+    // The last PCR is at 4.9 s; the packets after it are held at most one interval on.
+    const double end = std::chrono::duration<double>(a.now()).count();
+    CHECK(end >= 4.9);
+    CHECK(end <= 5.0 + 1e-6);
+}
+
+TEST_CASE("PCR clock: time keeps running when the PCR stops")
+{
+    // Constant 40 packets per 100 ms; PCRs stop after 1 s, PAT/PMT/video continue
+    // for another 4 s. The clock holds for kLatePcr, then runs on the packet rate.
+    Analyzer a;
+    a.feed(flatten(vbrStream({40}, 50, 1000)));
+    const double end = std::chrono::duration<double>(a.now()).count();
+    CHECK(end == doctest::Approx(5.0 - 1.0).epsilon(0.02)); // 5 s of packets, less the 1 s hold
+    CHECK(a.indicator(Indicator::PatError).count == 0);     // PATs keep coming at the extrapolated rate
+}

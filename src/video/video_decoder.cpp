@@ -346,7 +346,12 @@ void VideoDecoder::flush(Codecs& c)
 
 void VideoDecoder::drain(Codecs& c)
 {
-    if (c.inPes && !c.pes.empty()) processPes(c);
+    // The last PES has no successor to show it's complete (video PES usually carry
+    // no length), and a clip cut at an arbitrary point ends mid-frame. Decoding it
+    // would show a half picture as damaged, so it's dropped: at worst a complete
+    // file loses its last picture. (A PES with a length was decoded when complete.)
+    if (c.inPes && !c.pes.empty())
+        coreLog()->debug("Video: end of input; dropping the last, unterminated PES ({} bytes)", c.pes.size());
     c.pes.clear();
     c.inPes = false;
     // Flush the parser (it holds the last frame), then the decoder.
