@@ -1,9 +1,12 @@
 #pragma once
 
+#include "core/types.h"
+
 #include <atomic>
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <span>
 #include <string>
 
@@ -30,7 +33,15 @@ struct FileRunOptions {
     bool realtime = false; // pace reading so PCR stream time tracks wall-clock time
 };
 
-// Reads the whole file into the analyzer. Returns early if `stop` becomes true.
+// Receives each chunk read (with its arrival time) and returns the stream time
+// after processing it, which drives real-time pacing.
+using FeedFunction = std::function<Time(std::span<const std::uint8_t> chunk, Time arrival)>;
+
+// Reads the whole file through `feed`. Returns early if `stop` becomes true.
+void runFile(FileInput& input, const FeedFunction& feed, const FileRunOptions& options = {},
+             const std::atomic<bool>* stop = nullptr);
+
+// Convenience overload that feeds an analyzer directly.
 void runFile(FileInput& input, Analyzer& analyzer, const FileRunOptions& options = {},
              const std::atomic<bool>* stop = nullptr);
 

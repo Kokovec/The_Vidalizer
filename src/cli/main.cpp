@@ -2,6 +2,7 @@
 #include "app/logging.h"
 #include "core/alarm_log.h"
 #include "core/analyzer.h"
+#include "core/describe.h"
 #include "core/file_input.h"
 
 #include <algorithm>
@@ -41,29 +42,6 @@ void printAlarm(const AlarmEvent& e)
     std::fflush(stdout);
 }
 
-std::string pidLabel(const Analyzer& a, Pid pid)
-{
-    if (pid == kPatPid) return "PAT";
-    if (pid == kNullPid) return "null";
-    if (a.networkPid() == pid) return "NIT";
-    switch (pid) { // well-known DVB SI PIDs (not parsed yet)
-    case 0x0001: return "CAT";
-    case 0x0010: return "NIT (DVB)";
-    case 0x0011: return "SDT/BAT (DVB)";
-    case 0x0012: return "EIT (DVB)";
-    case 0x0014: return "TDT/TOT (DVB)";
-    default: break;
-    }
-    for (const auto& [num, prog] : a.programs()) {
-        if (prog.pmtPid == pid) return "PMT " + std::to_string(num);
-        if (!prog.pmt) continue;
-        for (const auto& es : prog.pmt->streams)
-            if (es.pid == pid) return std::string(streamTypeName(es.streamType)) + " (prog " + std::to_string(num) + ")";
-        if (prog.pmt->pcrPid == pid) return "PCR (prog " + std::to_string(num) + ")";
-    }
-    return "";
-}
-
 void printReport(const Analyzer& a, std::size_t maxEvents)
 {
     std::printf("Packet size   : %zu\n", a.packetSize());
@@ -97,7 +75,7 @@ void printReport(const Analyzer& a, std::size_t maxEvents)
                     static_cast<unsigned long long>(s.packets), s.bitrate / 1000.0,
                     static_cast<unsigned long long>(s.ccErrors), static_cast<unsigned long long>(s.transportErrors),
                     static_cast<unsigned long long>(s.scrambledPackets), static_cast<unsigned long long>(s.crcErrors),
-                    pidLabel(a, pid).c_str());
+                    describePid(pid, a.programs(), a.networkPid()).c_str());
     }
 
     std::puts("\nTR 101 290 Priority 1");

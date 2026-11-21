@@ -22,8 +22,15 @@ Release: use the `mingw-release` preset (output in `build\release`).
   - `file_input`: file reading, with optional pacing at the PCR rate.
   - `alarm_log`: writes alarm transitions to a JSON-lines file, one object per line, flushed after each line.
   - `log.h`: `coreLog()` returns the spdlog "core" logger. Log notable events only, never per packet.
-- `src/app/logging.*` (`vidalizer_logging` lib): spdlog setup shared by the GUI and the CLI. It creates the `app` (default), `ui` and `core` loggers sharing these sinks: colored stderr, a rotating file (5 MB × 3) and an in-memory ring buffer for the GUI Log panel.
-- `src/ui/`: ImGui app. Not yet connected to the core.
+  - `describe`: `describePid()`, a short label for a PID ("PMT 1", "H.264/AVC (prog 1)").
+- `src/app/` (`vidalizer_app` lib, no UI code):
+  - `logging`: spdlog setup shared by the GUI and the CLI. It creates the `app` (default), `ui` and `core` loggers sharing these sinks: colored stderr, a rotating file (5 MB × 3) and an in-memory ring buffer for the GUI Log panel.
+  - `session`: runs the file input and analyzer on a worker thread. A mutex guards the analyzer: the worker holds it per chunk; the UI takes a `Snapshot` copy and drains the queued alarm events and per-second `BitrateSample`s.
+- `src/ui/` (GUI):
+  - `app.cpp`: window, main loop, default dock layout (DockBuilder), menus, file dialog and drag-and-drop.
+  - `panels.cpp`: the Input, Overview, TR 101 290, PIDs, Alarms, Bitrate and Log panels.
+  - `ui_util.h`: formatting helpers and UTF-8 path conversion.
+  - Panels redraw from a snapshot refreshed at 10 Hz and never touch the analyzer directly.
 - `src/cli/`: `vidalizer-cli`, a headless report tool.
 - `tests/`: doctest unit tests. `ts_builder.h` builds synthetic streams (PAT, PMT, PCR, nulls) to inject faults into.
 - `src/main.cpp`: GUI entry point.
@@ -45,7 +52,11 @@ Streaming video analyzer with a GUI:
 - UI: Dear ImGui (docking branch) + SDL3, using the SDL_Renderer backend, with ImPlot for graphs. These were chosen over a web UI for density and live-update speed. Keep the analysis engine free of UI code so a web or remote front end can be added later.
 - Dependencies: SDL3, ImGui and ImPlot are fetched with CMake FetchContent and pinned in `CMakeLists.txt`. SDL3 is built static from source, because the SDL3 in this machine's MSYS2 is a broken, unowned leftover. Don't use `find_package(SDL3)`.
 - The exe statically links the MinGW runtime. Release builds use the Windows GUI subsystem (no console window).
-- The UI shell is in `src/ui/app.{h,cpp}`, with placeholder dock panels: Input, Overview, TR 101 290, PIDs, Bitrate. The docking layout is saved to `vidalizer_layout.ini` in the working directory.
+- GUI:
+  - The docking layout is saved to `vidalizer_layout.ini` in the working directory. If none is saved, or on View → Reset layout, the default layout is built.
+  - A file can be opened by passing it as a command-line argument (`vidalizer.exe file.ts`), dropping it on the window, using File → Open (Ctrl+O), or typing its path in the Input panel.
+  - The initial window size is limited to 90% of the usable display area.
+  - Paths from SDL and ImGui are UTF-8, so convert them with `pathFromUtf8`; never pass them to `std::filesystem::path(std::string)`.
 
 - TR 101 290 interpretation:
   - CC: one duplicate packet is allowed; packets without payload, PID 0x1FFF, and packets with the discontinuity_indicator set are exempt. CC state resets after a sync loss.
@@ -64,4 +75,6 @@ Streaming video analyzer with a GUI:
 - Tests: synthetic streams for unit tests. For checks on real captures, generate files with ffmpeg (`C:\ffmpeg\bin`), using `-f mpegts -muxrate`, with `-program` for MPTS.
 
 ## Status
-2026-11-20: The core engine, file input, CLI and unit tests are done. Priority 1 checks pass on ffmpeg-made SPTS and MPTS files, and a damaged file gets the right errors. Next: connect the core to the GUI (analysis on a worker thread, results shown in the panels), then the network inputs and the Priority 2 and 3 checks.
+2026-11-20:
+- Done: the core engine, file input, CLI, raise/clear alarms, spdlog diagnostics, and the GUI connected to the engine through `Session` with live panels.
+- Next: network inputs (UDP/RTP first), the Priority 2 and 3 checks, and an alarm JSON log option in the GUI.

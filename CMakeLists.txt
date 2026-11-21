@@ -82,6 +82,7 @@ add_library(vidalizer_core STATIC
   src/core/alarm_log.cpp
   src/core/analyzer.cpp
   src/core/crc32.cpp
+  src/core/describe.cpp
   src/core/file_input.cpp
   src/core/pcr_clock.cpp
   src/core/psi.cpp
@@ -94,16 +95,20 @@ target_link_libraries(vidalizer_core PUBLIC spdlog::spdlog)
 vid_warnings(vidalizer_core)
 
 # ---------------------------------------------------------------------------
-# Application diagnostic logging setup (shared by the GUI and the CLI)
+# App layer shared by the GUI and the CLI: diagnostic logging setup and the
+# threaded analysis session (no UI code)
 # ---------------------------------------------------------------------------
-add_library(vidalizer_logging STATIC src/app/logging.cpp)
-target_include_directories(vidalizer_logging PUBLIC src)
-target_link_libraries(vidalizer_logging PUBLIC spdlog::spdlog)
-target_compile_definitions(vidalizer_logging PUBLIC
+add_library(vidalizer_app STATIC
+  src/app/logging.cpp
+  src/app/session.cpp
+)
+target_include_directories(vidalizer_app PUBLIC src)
+target_link_libraries(vidalizer_app PUBLIC vidalizer_core spdlog::spdlog)
+target_compile_definitions(vidalizer_app PUBLIC
   VIDALIZER_VERSION="${PROJECT_VERSION}"
   VIDALIZER_BUILD_TYPE="$<CONFIG>"
 )
-vid_warnings(vidalizer_logging)
+vid_warnings(vidalizer_app)
 
 # ---------------------------------------------------------------------------
 # GUI application
@@ -111,10 +116,11 @@ vid_warnings(vidalizer_logging)
 add_executable(vidalizer
   src/main.cpp
   src/ui/app.cpp
+  src/ui/panels.cpp
 )
 vid_warnings(vidalizer)
 vid_static_runtime(vidalizer)
-target_link_libraries(vidalizer PRIVATE vidalizer_core vidalizer_logging imgui)
+target_link_libraries(vidalizer PRIVATE vidalizer_core vidalizer_app imgui)
 # GUI subsystem in Release (no console window); keep the console in Debug for logs.
 if(CMAKE_BUILD_TYPE STREQUAL "Release")
   set_target_properties(vidalizer PROPERTIES WIN32_EXECUTABLE TRUE)
@@ -126,7 +132,7 @@ endif()
 add_executable(vidalizer-cli src/cli/main.cpp)
 vid_warnings(vidalizer-cli)
 vid_static_runtime(vidalizer-cli)
-target_link_libraries(vidalizer-cli PRIVATE vidalizer_core vidalizer_logging)
+target_link_libraries(vidalizer-cli PRIVATE vidalizer_core vidalizer_app)
 
 # ---------------------------------------------------------------------------
 # Unit tests
@@ -147,12 +153,13 @@ if(VIDALIZER_BUILD_TESTS)
     tests/test_logging.cpp
     tests/test_main.cpp
     tests/test_parsing.cpp
+    tests/test_session.cpp
     tests/test_tr101290.cpp
   )
   vid_warnings(vidalizer_tests)
   # Tests use designated initializers that intentionally omit fields.
   target_compile_options(vidalizer_tests PRIVATE -Wno-missing-field-initializers)
   vid_static_runtime(vidalizer_tests)
-  target_link_libraries(vidalizer_tests PRIVATE vidalizer_core vidalizer_logging doctest::doctest)
+  target_link_libraries(vidalizer_tests PRIVATE vidalizer_core vidalizer_app doctest::doctest)
   add_test(NAME vidalizer_tests COMMAND vidalizer_tests)
 endif()

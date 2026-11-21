@@ -3,6 +3,8 @@
 #include "core/analyzer.h"
 #include "core/log.h"
 
+#include <algorithm>
+#include <optional>
 #include <thread>
 #include <vector>
 
@@ -33,38 +35,52 @@ std::size_t FileInput::read(std::span<std::uint8_t> buffer)
     return n;
 }
 
-void runFile(FileInput& input, Analyzer& analyzer, const FileRunOptions& options, const std::atomic<bool>* stop)
+void runFile(FileInput& input, const FeedFunction& feed, const FileRunOptions& options, const std::atomic<bool>* stop)
 {
     // Small chunks when pacing, so sleeps stay short; large ones otherwise.
     std::vector<std::uint8_t> buffer(options.realtime ? 188 * 64 : 188 * 1024);
 
     using Clock = std::chrono::steady_clock;
     const auto wallStart = Clock::now();
+    auto stopRequested = [&] { return stop && stop->load(std::memory_order_relaxed); };
     std::optional<Time> streamStart;
+    Time streamNow{0};
 
     coreLog()->debug("Reading {}{}", input.path().string(), options.realtime ? " at real-time pace" : "");
     bool stopped = false;
     while (true) {
-        if (stop && stop->load(std::memory_order_relaxed)) {
+        if (stopRequested()) {
             stopped = true;
             break;
         }
         const std::size_t n = input.read(buffer);
         if (n == 0) break;
-        analyzer.feed(std::span(buffer).first(n), std::chrono::duration_cast<Time>(Clock::now() - wallStart));
+        streamNow = feed(std::span(buffer).first(n), std::chrono::duration_cast<Time>(Clock::now() - wallStart));
 
         if (options.realtime) {
-            if (!streamStart) streamStart = analyzer.now();
-            const Time streamElapsed = analyzer.now() - *streamStart;
-            const Time wallElapsed = std::chrono::duration_cast<Time>(Clock::now() - wallStart);
-            if (streamElapsed > wallElapsed) std::this_thread::sleep_for(streamElapsed - wallElapsed);
+            if (!streamStart) streamStart = streamNow;
+            const auto due = wallStart + (streamNow - *streamStart);
+            // Sleep in short slices so a stop request is noticed quickly.
+            while (Clock::now() < due && !stopRequested())
+                std::this_thread::sleep_for(std::min<Clock::duration>(due - Clock::now(), std::chrono::milliseconds(50)));
         }
     }
 
     const double wallSec = std::chrono::duration<double>(Clock::now() - wallStart).count();
-    coreLog()->info("{} {}: {} of {} bytes in {:.2f} s ({} packets, {:.3f} s of stream)",
+    coreLog()->info("{} {}: {} of {} bytes in {:.2f} s ({:.3f} s of stream)",
                     stopped ? "Stopped reading" : "Finished reading", input.path().string(), input.position(),
-                    input.size(), wallSec, analyzer.totalPackets(), std::chrono::duration<double>(analyzer.now()).count());
+                    input.size(), wallSec, std::chrono::duration<double>(streamNow).count());
+}
+
+void runFile(FileInput& input, Analyzer& analyzer, const FileRunOptions& options, const std::atomic<bool>* stop)
+{
+    runFile(
+        input,
+        [&](std::span<const std::uint8_t> chunk, Time arrival) {
+            analyzer.feed(chunk, arrival);
+            return analyzer.now();
+        },
+        options, stop);
 }
 
 } // namespace vid::core

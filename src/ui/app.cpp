@@ -1,16 +1,17 @@
 #include "ui/app.h"
 
 #include "app/logging.h"
+#include "ui/ui_util.h"
 
 #include <SDL3/SDL.h>
 #include <imgui.h>
 #include <imgui_impl_sdl3.h>
 #include <imgui_impl_sdlrenderer3.h>
+#include <imgui_internal.h> // DockBuilder API
 #include <implot.h>
 
 #include <algorithm>
-#include <memory>
-#include <string>
+#include <cstdio>
 
 namespace vid::ui {
 
@@ -18,36 +19,20 @@ namespace {
 constexpr const char* kWindowTitle = "The Vidalizer";
 constexpr int kInitialWidth = 1600;
 constexpr int kInitialHeight = 900;
-
-std::shared_ptr<spdlog::logger> uiLog()
-{
-    if (auto l = spdlog::get("ui")) return l;
-    if (auto d = spdlog::default_logger()) return d;
-    static const auto silent = std::make_shared<spdlog::logger>("ui");
-    return silent;
-}
+constexpr auto kSnapshotInterval = std::chrono::milliseconds(100); // panels refresh at 10 Hz
+constexpr std::size_t kMaxAlarmHistory = 20000;
+constexpr std::size_t kMaxSamples = 36000; // 10 h at one sample per second
 
 void openLogFolder()
 {
     std::string url = "file:///" + vid::logging::defaultLogDir().generic_string();
     if (!SDL_OpenURL(url.c_str())) uiLog()->warn("Could not open {}: {}", url, SDL_GetError());
 }
-
-ImVec4 levelColor(spdlog::level::level_enum level)
-{
-    switch (level) {
-    case spdlog::level::trace: return {0.55f, 0.55f, 0.55f, 1.0f};
-    case spdlog::level::debug: return {0.60f, 0.75f, 0.90f, 1.0f};
-    case spdlog::level::warn: return {1.00f, 0.80f, 0.30f, 1.0f};
-    case spdlog::level::err:
-    case spdlog::level::critical: return {1.00f, 0.40f, 0.40f, 1.0f};
-    default: return ImGui::GetStyleColorVec4(ImGuiCol_Text);
-    }
-}
 } // namespace
 
 App::~App()
 {
+    session_.stop();
     if (imguiReady_) {
         ImGui_ImplSDLRenderer3_Shutdown();
         ImGui_ImplSDL3_Shutdown();
@@ -69,11 +54,17 @@ bool App::init()
         return false;
     }
 
-    const float scale = SDL_GetDisplayContentScale(SDL_GetPrimaryDisplay());
+    const SDL_DisplayID display = SDL_GetPrimaryDisplay();
+    const float scale = SDL_GetDisplayContentScale(display);
+    int width = static_cast<int>(kInitialWidth * scale);
+    int height = static_cast<int>(kInitialHeight * scale);
+    if (SDL_Rect usable; SDL_GetDisplayUsableBounds(display, &usable)) { // keep the window on screen
+        width = std::min(width, usable.w * 9 / 10);
+        height = std::min(height, usable.h * 9 / 10);
+    }
     const SDL_WindowFlags flags =
         SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIDDEN | SDL_WINDOW_HIGH_PIXEL_DENSITY;
-    window_ = SDL_CreateWindow(kWindowTitle, static_cast<int>(kInitialWidth * scale),
-                               static_cast<int>(kInitialHeight * scale), flags);
+    window_ = SDL_CreateWindow(kWindowTitle, width, height, flags);
     if (!window_) {
         uiLog()->critical("SDL_CreateWindow failed: {}", SDL_GetError());
         return false;
@@ -119,6 +110,7 @@ int App::run()
             if (event.type == SDL_EVENT_WINDOW_CLOSE_REQUESTED &&
                 event.window.windowID == SDL_GetWindowID(window_))
                 running_ = false;
+            if (event.type == SDL_EVENT_DROP_FILE && event.drop.data) openFile(event.drop.data);
         }
 
         // Don't spin while minimized.
@@ -126,6 +118,16 @@ int App::run()
             SDL_Delay(10);
             continue;
         }
+
+        {
+            std::optional<std::string> chosen;
+            {
+                std::lock_guard lock(dialogMutex_);
+                chosen.swap(dialogPath_);
+            }
+            if (chosen) openFile(*chosen);
+        }
+        pollSession();
 
         ImGui_ImplSDLRenderer3_NewFrame();
         ImGui_ImplSDL3_NewFrame();
@@ -144,15 +146,113 @@ int App::run()
     return 0;
 }
 
+// ---------------------------------------------------------------------------
+// Analysis session plumbing
+// ---------------------------------------------------------------------------
+
+void App::openFile(const std::string& path)
+{
+    std::snprintf(pathBuf_, sizeof(pathBuf_), "%s", path.c_str());
+    startAnalysis();
+}
+
+void App::startAnalysis()
+{
+    std::string path = pathBuf_;
+    // Tolerate a pasted path in quotes and surrounding whitespace.
+    auto isJunk = [](char c) { return c == '"' || c == ' ' || c == '\t'; };
+    while (!path.empty() && isJunk(path.front())) path.erase(path.begin());
+    while (!path.empty() && isJunk(path.back())) path.pop_back();
+    if (path.empty()) {
+        inputError_ = "Enter a file path, click Browse..., or drop a file on the window.";
+        return;
+    }
+
+    alarmHistory_.clear();
+    sampleTimes_.clear();
+    sampleTotal_.clear();
+    samplePids_.clear();
+    inputError_.clear();
+
+    core::FileRunOptions options;
+    options.realtime = realtime_;
+    std::string error;
+    if (!session_.startFile(pathFromUtf8(path), options, {}, &error)) inputError_ = error;
+    snap_ = session_.snapshot();
+    lastSnapshot_ = std::chrono::steady_clock::now();
+}
+
+void App::pollSession()
+{
+    const auto now = std::chrono::steady_clock::now();
+    if (now - lastSnapshot_ >= kSnapshotInterval || session_.state() != snap_.state) {
+        snap_ = session_.snapshot();
+        lastSnapshot_ = now;
+    }
+
+    session_.drainAlarms(alarmHistory_);
+    if (alarmHistory_.size() > kMaxAlarmHistory)
+        alarmHistory_.erase(alarmHistory_.begin(),
+                            alarmHistory_.begin() + static_cast<std::ptrdiff_t>(alarmHistory_.size() - kMaxAlarmHistory));
+
+    std::vector<app::BitrateSample> samples;
+    session_.drainBitrateSamples(samples);
+    for (const auto& s : samples) {
+        const std::size_t index = sampleTimes_.size();
+        sampleTimes_.push_back(seconds(s.time));
+        sampleTotal_.push_back(s.total / 1e6);
+        for (const auto& [pid, bps] : s.pids) {
+            auto& series = samplePids_[pid];
+            series.resize(index, 0.0); // a PID that appears late starts at zero
+            series.push_back(bps / 1e6);
+        }
+        for (auto& [pid, series] : samplePids_) series.resize(index + 1, 0.0);
+    }
+    if (sampleTimes_.size() > kMaxSamples) {
+        const auto drop = static_cast<std::ptrdiff_t>(sampleTimes_.size() - kMaxSamples);
+        sampleTimes_.erase(sampleTimes_.begin(), sampleTimes_.begin() + drop);
+        sampleTotal_.erase(sampleTotal_.begin(), sampleTotal_.begin() + drop);
+        for (auto& [pid, series] : samplePids_) series.erase(series.begin(), series.begin() + drop);
+    }
+}
+
+void App::showOpenDialog()
+{
+    static const SDL_DialogFileFilter kFilters[] = {
+        {"Transport streams", "ts;m2ts;mts;trp"},
+        {"All files", "*"},
+    };
+    SDL_ShowOpenFileDialog(
+        [](void* userdata, const char* const* files, int) {
+            if (!files || !files[0]) return; // cancelled or failed
+            auto* self = static_cast<App*>(userdata);
+            std::lock_guard lock(self->dialogMutex_);
+            self->dialogPath_ = files[0];
+        },
+        this, window_, kFilters, 2, nullptr, false);
+}
+
+// ---------------------------------------------------------------------------
+// Frame, menus, layout
+// ---------------------------------------------------------------------------
+
 void App::drawFrame()
 {
     drawMenuBar();
-    ImGui::DockSpaceOverViewport();
+    const ImGuiID dockspace = ImGui::DockSpaceOverViewport();
+    if (!layoutChecked_ || resetLayout_) {
+        // Build the default layout on first run (no saved layout) or on request.
+        ImGuiDockNode* node = ImGui::DockBuilderGetNode(dockspace);
+        if (resetLayout_ || !node || !node->IsSplitNode()) buildDefaultLayout(dockspace);
+        layoutChecked_ = true;
+        resetLayout_ = false;
+    }
 
     drawInputPanel();
     drawOverviewPanel();
     drawTr101290Panel();
     drawPidPanel();
+    drawAlarmsPanel();
     drawBitratePanel();
     drawLogPanel();
 
@@ -160,13 +260,52 @@ void App::drawFrame()
     if (showImPlotDemo_) ImPlot::ShowDemoWindow(&showImPlotDemo_);
 }
 
+//  +---------+-----------------+----------------------+
+//  | Input   | TR 101 290      | PIDs                 |
+//  |---------|                 |                      |
+//  |Overview +-----------------+----------------------+
+//  |         | Alarms          | Bitrate / Log        |
+//  +---------+-----------------+----------------------+
+void App::buildDefaultLayout(unsigned dockspaceId)
+{
+    const ImGuiID root = dockspaceId;
+    ImGui::DockBuilderRemoveNode(root);
+    ImGui::DockBuilderAddNode(root, ImGuiDockNodeFlags_DockSpace);
+    ImGui::DockBuilderSetNodeSize(root, ImGui::GetMainViewport()->WorkSize);
+
+    ImGuiID right = 0, leftBottom = 0, bottom = 0, topRight = 0, bottomRight = 0;
+    const ImGuiID left = ImGui::DockBuilderSplitNode(root, ImGuiDir_Left, 0.24f, nullptr, &right);
+    const ImGuiID leftTop = ImGui::DockBuilderSplitNode(left, ImGuiDir_Up, 0.42f, nullptr, &leftBottom);
+    const ImGuiID top = ImGui::DockBuilderSplitNode(right, ImGuiDir_Up, 0.55f, nullptr, &bottom);
+    const ImGuiID topLeft = ImGui::DockBuilderSplitNode(top, ImGuiDir_Left, 0.40f, nullptr, &topRight);
+    const ImGuiID bottomLeft = ImGui::DockBuilderSplitNode(bottom, ImGuiDir_Left, 0.45f, nullptr, &bottomRight);
+
+    ImGui::DockBuilderDockWindow("Input", leftTop);
+    ImGui::DockBuilderDockWindow("Overview", leftBottom);
+    ImGui::DockBuilderDockWindow("TR 101 290", topLeft);
+    ImGui::DockBuilderDockWindow("PIDs", topRight);
+    ImGui::DockBuilderDockWindow("Alarms", bottomLeft);
+    ImGui::DockBuilderDockWindow("Log", bottomRight);
+    ImGui::DockBuilderDockWindow("Bitrate", bottomRight);
+    ImGui::DockBuilderFinish(root);
+    uiLog()->debug("Built default panel layout");
+}
+
 void App::drawMenuBar()
 {
     if (!ImGui::BeginMainMenuBar()) return;
     if (ImGui::BeginMenu("File")) {
+        if (ImGui::MenuItem("Open TS file...", "Ctrl+O")) showOpenDialog();
+        if (ImGui::MenuItem("Stop analysis", nullptr, false, snap_.state == app::SessionState::Running))
+            session_.stop();
+        ImGui::Separator();
         if (ImGui::MenuItem("Open log folder")) openLogFolder();
         ImGui::Separator();
         if (ImGui::MenuItem("Exit", "Alt+F4")) running_ = false;
+        ImGui::EndMenu();
+    }
+    if (ImGui::BeginMenu("View")) {
+        if (ImGui::MenuItem("Reset layout")) resetLayout_ = true;
         ImGui::EndMenu();
     }
     if (ImGui::BeginMenu("Help")) {
@@ -175,86 +314,8 @@ void App::drawMenuBar()
         ImGui::EndMenu();
     }
     ImGui::EndMainMenuBar();
-}
 
-// --- Placeholder panels. These will be wired to the analysis engine. ---
-
-void App::drawInputPanel()
-{
-    ImGui::Begin("Input");
-    ImGui::TextDisabled("No input selected.");
-    ImGui::End();
-}
-
-void App::drawOverviewPanel()
-{
-    ImGui::Begin("Overview");
-    ImGui::TextDisabled("Stream summary: programs, total bitrate, packet counts.");
-    ImGui::End();
-}
-
-void App::drawTr101290Panel()
-{
-    ImGui::Begin("TR 101 290");
-    ImGui::TextDisabled("Priority 1 / 2 / 3 checks.");
-    ImGui::End();
-}
-
-void App::drawPidPanel()
-{
-    ImGui::Begin("PIDs");
-    ImGui::TextDisabled("Per-PID table: type, bitrate, CC errors.");
-    ImGui::End();
-}
-
-void App::drawBitratePanel()
-{
-    ImGui::Begin("Bitrate");
-    ImGui::TextDisabled("Bitrate over time.");
-    ImGui::End();
-}
-
-// Application diagnostics from the in-memory log buffer.
-void App::drawLogPanel()
-{
-    if (!ImGui::Begin("Log")) {
-        ImGui::End();
-        return;
-    }
-
-    static const char* kLevels[] = {"trace", "debug", "info", "warn", "error", "critical"};
-    ImGui::SetNextItemWidth(ImGui::GetFontSize() * 7);
-    ImGui::Combo("Level", &logMinLevel_, kLevels, IM_ARRAYSIZE(kLevels));
-    ImGui::SameLine();
-    ImGui::Checkbox("Auto-scroll", &logAutoScroll_);
-    ImGui::SameLine();
-    if (ImGui::Button("Open folder")) openLogFolder();
-    if (auto file = vid::logging::currentLogFile()) {
-        ImGui::SameLine();
-        ImGui::TextDisabled("%s", file->string().c_str());
-    }
-    ImGui::Separator();
-
-    const auto all = vid::logging::recentLines();
-    std::vector<const vid::logging::LogLine*> lines;
-    lines.reserve(all.size());
-    for (const auto& l : all)
-        if (static_cast<int>(l.level) >= logMinLevel_) lines.push_back(&l);
-
-    ImGui::BeginChild("lines", ImVec2(0, 0), ImGuiChildFlags_None, ImGuiWindowFlags_HorizontalScrollbar);
-    ImGuiListClipper clipper;
-    clipper.Begin(static_cast<int>(lines.size()));
-    while (clipper.Step()) {
-        for (int i = clipper.DisplayStart; i < clipper.DisplayEnd; ++i) {
-            const auto& l = *lines[static_cast<std::size_t>(i)];
-            const auto lvl = spdlog::level::to_string_view(l.level);
-            ImGui::TextColored(levelColor(l.level), "%s %-5.*s [%s] %s", l.time.c_str(), static_cast<int>(lvl.size()),
-                               lvl.data(), l.logger.c_str(), l.text.c_str());
-        }
-    }
-    if (logAutoScroll_ && ImGui::GetScrollY() >= ImGui::GetScrollMaxY()) ImGui::SetScrollHereY(1.0f);
-    ImGui::EndChild();
-    ImGui::End();
+    if (ImGui::IsKeyChordPressed(ImGuiMod_Ctrl | ImGuiKey_O)) showOpenDialog();
 }
 
 } // namespace vid::ui

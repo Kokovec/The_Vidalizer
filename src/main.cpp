@@ -4,7 +4,7 @@
 #include "app/logging.h"
 #include "ui/app.h"
 
-int main(int, char**)
+int main(int argc, char** argv)
 {
     vid::logging::Options logOptions;
     logOptions.file = vid::logging::defaultLogDir() / "vidalizer.log";
@@ -21,7 +21,10 @@ int main(int, char**)
     int rc = 1;
     {
         vid::ui::App app;
-        if (app.init()) rc = app.run();
+        if (app.init()) {
+            if (argc > 1) app.openFile(argv[1]); // vidalizer.exe capture.ts
+            rc = app.run();
+        }
     }
 
     spdlog::info("Exiting with code {}", rc);
