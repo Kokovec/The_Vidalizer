@@ -1,0 +1,5 @@
+build/
+.cache/
+*.exe
+*.o
+vidalizer_layout.ini
