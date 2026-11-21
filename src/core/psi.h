@@ -4,6 +4,7 @@
 
 #include <optional>
 #include <span>
+#include <string>
 #include <vector>
 
 namespace vid::core {
@@ -48,9 +49,30 @@ struct Pmt {
     std::vector<ElementaryStream> streams;
 };
 
-// Parse one PAT / PMT section. The CRC is not checked here.
+// DVB SDT (EN 300 468): one service and what its service_descriptor says.
+struct SdtService {
+    std::uint16_t serviceId = 0;
+    std::optional<std::uint8_t> serviceType;
+    std::string provider; // UTF-8
+    std::string name;     // UTF-8
+};
+
+struct Sdt {
+    std::uint16_t transportStreamId = 0;
+    std::uint16_t originalNetworkId = 0;
+    std::uint8_t version = 0;
+    std::vector<SdtService> services;
+};
+
+// Parse one PAT / PMT / SDT section. The CRC is not checked here.
 std::optional<Pat> parsePatSection(std::span<const std::uint8_t> section);
 std::optional<Pmt> parsePmtSection(std::span<const std::uint8_t> section);
+std::optional<Sdt> parseSdtSection(std::span<const std::uint8_t> section); // table_id 0x42 or 0x46
+
+// DVB text (EN 300 468 Annex A) to UTF-8: the default table (treated as Latin), the
+// ISO/IEC 8859 selectors, UTF-8 (0x15) and UCS-2 (0x11). Control codes are dropped.
+std::string dvbTextToUtf8(std::span<const std::uint8_t> text);
+const char* serviceTypeName(std::uint8_t serviceType);
 
 const char* streamTypeName(std::uint8_t streamType);
 // MPEG-1/2, MPEG-4 part 2, H.264, HEVC, VVC and similar video stream_types.

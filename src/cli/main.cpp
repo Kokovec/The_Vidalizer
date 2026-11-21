@@ -138,25 +138,33 @@ void printReport(const Analyzer& a, std::size_t maxEvents, const std::string& ti
 
     std::printf("\nPrograms (%zu)\n", a.programs().size());
     for (const auto& [num, prog] : a.programs()) {
-        std::printf("  Program %u  PMT 0x%04X", num, prog.pmtPid);
+        std::printf("  Program %u", num);
+        if (auto svc = a.services().find(num); svc != a.services().end()) {
+            const SdtService& s = svc->second;
+            std::printf("  \"%s\"", s.name.c_str());
+            if (!s.provider.empty()) std::printf(" (%s)", s.provider.c_str());
+            if (s.serviceType) std::printf(", %s", serviceTypeName(*s.serviceType));
+        }
+        std::printf("\n    PMT 0x%04X", prog.pmtPid);
         if (!prog.pmt) {
             std::puts("  (PMT not received)");
             continue;
         }
         std::printf("  PCR 0x%04X  v%u\n", prog.pmt->pcrPid, prog.pmt->version);
         for (const auto& es : prog.pmt->streams)
-            std::printf("    0x%04X  type 0x%02X  %s\n", es.pid, es.streamType, streamTypeName(es.streamType));
+            std::printf("    0x%04X  type 0x%02X  %s\n", es.pid, es.streamType, describeStream(es).c_str());
     }
 
     std::printf("\nPIDs (%zu)\n", a.pids().size());
-    std::printf("  %-6s %10s %8s %6s %6s %6s %5s  %s\n", "PID", "packets", "kbit/s", "CC", "TEI", "scrmb", "CRC",
+    std::printf("  %-6s %10s %8s %6s %6s %6s %5s  %s\n", "PID", "packets", "avg kb/s", "CC", "TEI", "scrmb", "CRC",
                 "content");
     for (const auto& [pid, s] : a.pids()) {
         std::printf("  0x%04X %10llu %8.1f %6llu %6llu %6llu %5llu  %s\n", pid,
-                    static_cast<unsigned long long>(s.packets), s.bitrate / 1000.0,
+                    static_cast<unsigned long long>(s.packets),
+                    a.now() > Time{0} ? static_cast<double>(s.packets) * 188 * 8 / seconds(a.now()) / 1000.0 : 0.0,
                     static_cast<unsigned long long>(s.ccErrors), static_cast<unsigned long long>(s.transportErrors),
                     static_cast<unsigned long long>(s.scrambledPackets), static_cast<unsigned long long>(s.crcErrors),
-                    describePid(pid, a.programs(), a.networkPid()).c_str());
+                    describePid(pid, a.programs(), a.networkPid(), &a.services()).c_str());
     }
 
     // PCR PIDs: interval and accuracy (2.3, 2.4).

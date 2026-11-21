@@ -280,6 +280,21 @@ void Analyzer::onSection(Pid pid, std::span<const std::uint8_t> section)
         return;
     }
 
+    // Service names from the SDT actual (for the report, whatever Priority 3 says).
+    if (pid == 0x0011 && h->tableId == 0x42 && h->currentNext) {
+        if (auto sdt = parseSdtSection(section); sdt && (!tsid_ || sdt->transportStreamId == *tsid_)) {
+            for (auto& svc : sdt->services) {
+                auto& slot = services_[svc.serviceId];
+                if (slot.name != svc.name || slot.provider != svc.provider || slot.serviceType != svc.serviceType) {
+                    if (slot.name.empty() && !svc.name.empty())
+                        coreLog()->debug("Service {}: \"{}\" ({}), provider \"{}\"", svc.serviceId, svc.name,
+                                         svc.serviceType ? serviceTypeName(*svc.serviceType) : "?", svc.provider);
+                    slot = std::move(svc);
+                }
+            }
+        }
+    }
+
     // Priority 3: DVB SI (NIT, SDT/BAT, EIT, RST, TDT/TOT).
     if (pid != kPatPid && !isPmtPid(pid)) {
         if (options_.priority3) checkSi(pid, *h);

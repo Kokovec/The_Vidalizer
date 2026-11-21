@@ -83,6 +83,135 @@ std::optional<Pmt> parsePmtSection(std::span<const std::uint8_t> s)
     return pmt;
 }
 
+namespace {
+
+void appendUtf8(std::string& out, std::uint32_t cp)
+{
+    if (cp < 0x80) {
+        out += static_cast<char>(cp);
+    } else if (cp < 0x800) {
+        out += static_cast<char>(0xC0 | (cp >> 6));
+        out += static_cast<char>(0x80 | (cp & 0x3F));
+    } else {
+        out += static_cast<char>(0xE0 | (cp >> 12));
+        out += static_cast<char>(0x80 | ((cp >> 6) & 0x3F));
+        out += static_cast<char>(0x80 | (cp & 0x3F));
+    }
+}
+
+// One byte of a single-byte DVB table: `iso8859` = 0 for the default (ISO 6937,
+// treated as Latin-1, which covers plain text), else the 8859 part.
+void appendSingleByte(std::string& out, std::uint8_t b, int iso8859)
+{
+    if (b < 0x20) return;
+    if (b >= 0x80 && b <= 0x9F) { // DVB control codes: 0x8A is a line break
+        if (b == 0x8A) out += ' ';
+        return;
+    }
+    if (iso8859 == 5 && b >= 0xA1 && b != 0xAD && b != 0xF0 && b != 0xFD) { // Cyrillic
+        appendUtf8(out, 0x0400u + (b - 0xA0u));
+        return;
+    }
+    appendUtf8(out, b); // Latin-1 (exact for 8859-1, an approximation for the others)
+}
+
+} // namespace
+
+std::string dvbTextToUtf8(std::span<const std::uint8_t> t)
+{
+    std::string out;
+    if (t.empty()) return out;
+    int iso8859 = 0;
+    std::size_t i = 0;
+    const std::uint8_t first = t[0];
+    if (first >= 0x01 && first <= 0x0B) { // ISO 8859-5 .. 8859-15
+        iso8859 = first + 4;
+        i = 1;
+    } else if (first == 0x10 && t.size() >= 3) { // ISO 8859-N, N in the next two bytes
+        iso8859 = (t[1] << 8) | t[2];
+        i = 3;
+    } else if (first == 0x11) { // UCS-2 big-endian
+        for (i = 1; i + 1 < t.size(); i += 2) {
+            const std::uint32_t cp = (std::uint32_t{t[i]} << 8) | t[i + 1];
+            if (cp >= 0x20 && (cp < 0xE080 || cp > 0xE09F)) appendUtf8(out, cp);
+        }
+        return out;
+    } else if (first == 0x15) { // UTF-8
+        out.assign(t.begin() + 1, t.end());
+        std::erase_if(out, [](char c) { return static_cast<unsigned char>(c) < 0x20; });
+        return out;
+    } else if (first < 0x20) { // other tables (Korean, Chinese, ...): keep the ASCII
+        for (i = 1; i < t.size(); ++i)
+            if (t[i] >= 0x20 && t[i] < 0x80) out += static_cast<char>(t[i]);
+        return out;
+    }
+    for (; i < t.size(); ++i) appendSingleByte(out, t[i], iso8859);
+    return out;
+}
+
+std::optional<Sdt> parseSdtSection(std::span<const std::uint8_t> s)
+{
+    const auto h = parseSectionHeader(s);
+    if (!h || (h->tableId != 0x42 && h->tableId != 0x46) || !h->syntaxIndicator) return std::nullopt;
+    const std::size_t end = 3u + h->sectionLength - kCrcSize;
+    if (end < kLongHeader + 3) return std::nullopt;
+
+    Sdt sdt;
+    sdt.transportStreamId = h->tableIdExtension;
+    sdt.version = h->version;
+    sdt.originalNetworkId = read16(&s[8]);
+    std::size_t i = kLongHeader + 3; // original_network_id, reserved
+    while (i + 5 <= end) {
+        SdtService svc;
+        svc.serviceId = read16(&s[i]);
+        const std::size_t descLen = read12(&s[i + 3]);
+        i += 5;
+        if (i + descLen > end) return std::nullopt;
+        for (std::size_t d = i; d + 2 <= i + descLen;) {
+            const std::uint8_t tag = s[d];
+            const std::size_t len = s[d + 1];
+            if (d + 2 + len > i + descLen) break;
+            if (tag == 0x48 && len >= 3) { // service_descriptor
+                const std::uint8_t* p = &s[d + 2];
+                svc.serviceType = p[0];
+                const std::size_t providerLen = p[1];
+                if (2 + providerLen < len) {
+                    svc.provider = dvbTextToUtf8(std::span(p + 2, providerLen));
+                    const std::size_t nameLen = p[2 + providerLen];
+                    if (3 + providerLen + nameLen <= len)
+                        svc.name = dvbTextToUtf8(std::span(p + 3 + providerLen, nameLen));
+                }
+            }
+            d += 2 + len;
+        }
+        i += descLen;
+        sdt.services.push_back(std::move(svc));
+    }
+    return sdt;
+}
+
+const char* serviceTypeName(std::uint8_t t)
+{
+    switch (t) {
+    case 0x01: return "TV";
+    case 0x02: return "radio";
+    case 0x03: return "teletext";
+    case 0x04: return "NVOD reference";
+    case 0x05: return "NVOD time-shifted";
+    case 0x06: return "mosaic";
+    case 0x07: return "FM radio";
+    case 0x0A: return "radio (advanced codec)";
+    case 0x0C: return "data broadcast";
+    case 0x10: return "DVB MHP";
+    case 0x11: return "HD TV (MPEG-2)";
+    case 0x16: return "SD TV (advanced codec)";
+    case 0x19: return "HD TV (advanced codec)";
+    case 0x1F: return "UHD TV (HEVC)";
+    case 0x20: return "UHD TV (HEVC, HDR)";
+    default: return "other";
+    }
+}
+
 bool isVideoStreamType(std::uint8_t t)
 {
     switch (t) {

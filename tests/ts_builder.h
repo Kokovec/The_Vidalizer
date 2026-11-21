@@ -119,7 +119,16 @@ inline Bytes makeSdt(std::uint16_t tsid, std::uint16_t onid, const std::vector<s
     Bytes s{tableId, 0xF0, 0x00, static_cast<std::uint8_t>(tsid >> 8), static_cast<std::uint8_t>(tsid), 0xC1, 0x00, 0x00,
             static_cast<std::uint8_t>(onid >> 8), static_cast<std::uint8_t>(onid), 0xFF};
     for (std::uint16_t sid : services) {
-        s.insert(s.end(), {static_cast<std::uint8_t>(sid >> 8), static_cast<std::uint8_t>(sid), 0xFC, 0x80, 0x00});
+        // service_descriptor: digital TV, provider "Vidalizer", name "Service <sid>".
+        const std::string provider = "Vidalizer", name = "Service " + std::to_string(sid);
+        Bytes desc{0x48, static_cast<std::uint8_t>(3 + provider.size() + name.size()), 0x01,
+                   static_cast<std::uint8_t>(provider.size())};
+        desc.insert(desc.end(), provider.begin(), provider.end());
+        desc.push_back(static_cast<std::uint8_t>(name.size()));
+        desc.insert(desc.end(), name.begin(), name.end());
+        s.insert(s.end(), {static_cast<std::uint8_t>(sid >> 8), static_cast<std::uint8_t>(sid), 0xFC,
+                           static_cast<std::uint8_t>(0x80 | (desc.size() >> 8)), static_cast<std::uint8_t>(desc.size())});
+        s.insert(s.end(), desc.begin(), desc.end());
     }
     return finishSection(std::move(s));
 }

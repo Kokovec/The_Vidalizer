@@ -147,6 +147,10 @@ void Session::prepare(std::string source, std::uint64_t sourceSize, const core::
         if (pendingAlarms_.size() > kMaxPending) pendingAlarms_.pop_front();
         if (capture_) capture_->onAlarm(e);
     });
+    analyzer_->setErrorCallback([this](const core::ErrorEvent& e) {
+        pendingErrors_.push_back(e); // mutex_ held: called from feed()/advance()
+        if (pendingErrors_.size() > kMaxPendingErrors) pendingErrors_.pop_front();
+    });
     analyzer_->setPacketCallback([this](std::span<const std::uint8_t> packet, core::Pid pid, core::Time t) {
         if (capture_) capture_->onPacket(packet, pid, t);
         if (tap_) tap_(packet, pid, streamTypeOf(pid), t);
@@ -159,6 +163,7 @@ void Session::prepare(std::string source, std::uint64_t sourceSize, const core::
     pendingAlarms_.clear();
     pendingSamples_.clear();
     pendingClips_.clear();
+    pendingErrors_.clear();
     streamTypesVersion_ = ~0ull; // a new analyzer starts its PSI version over
     nextSample_ = kSampleInterval;
 }
@@ -325,6 +330,7 @@ Snapshot Session::snapshot() const
     s.activeAlarms = a.activeAlarms();
     s.pids = a.pids();
     s.programs = a.programs();
+    s.services = a.services();
     return s;
 }
 
@@ -335,11 +341,19 @@ void Session::drainAlarms(std::vector<core::AlarmEvent>& out)
     pendingAlarms_.clear();
 }
 
+void Session::drainErrors(std::vector<core::ErrorEvent>& out)
+{
+    std::lock_guard lock(mutex_);
+    out.insert(out.end(), std::make_move_iterator(pendingErrors_.begin()), std::make_move_iterator(pendingErrors_.end()));
+    pendingErrors_.clear();
+}
+
 void Session::drainClips(std::vector<core::CaptureClip>& out)
 {
     std::lock_guard lock(mutex_);
     out.insert(out.end(), std::make_move_iterator(pendingClips_.begin()), std::make_move_iterator(pendingClips_.end()));
     pendingClips_.clear();
+    pendingErrors_.clear();
 }
 
 void Session::drainBitrateSamples(std::vector<BitrateSample>& out)

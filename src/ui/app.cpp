@@ -335,6 +335,8 @@ core::UdpEndpoint App::udpEndpointFromFields() const
 void App::resetHistories()
 {
     alarmHistory_.clear();
+    errorHistory_.clear();
+    errorFilter_ = -1;
     sampleTimes_.clear();
     sampleTotal_.clear();
     samplePids_.clear();
@@ -510,6 +512,10 @@ void App::pollSession()
     }
 
     session_.drainAlarms(alarmHistory_);
+    session_.drainErrors(errorHistory_);
+    if (errorHistory_.size() > kMaxErrorHistory)
+        errorHistory_.erase(errorHistory_.begin(),
+                            errorHistory_.begin() + static_cast<std::ptrdiff_t>(errorHistory_.size() - kMaxErrorHistory));
     if (alarmHistory_.size() > kMaxAlarmHistory)
         alarmHistory_.erase(alarmHistory_.begin(),
                             alarmHistory_.begin() + static_cast<std::ptrdiff_t>(alarmHistory_.size() - kMaxAlarmHistory));

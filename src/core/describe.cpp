@@ -38,6 +38,8 @@ std::optional<std::uint16_t> dataBroadcastId(const std::vector<std::uint8_t>& d)
     return std::nullopt;
 }
 
+} // namespace
+
 std::string describeStream(const ElementaryStream& es)
 {
     std::string name = streamTypeName(es.streamType);
@@ -49,19 +51,33 @@ std::string describeStream(const ElementaryStream& es)
     return name;
 }
 
-} // namespace
+std::string programLabel(std::uint16_t program, const std::map<std::uint16_t, SdtService>* services)
+{
+    std::string label = "prog " + std::to_string(program);
+    if (services)
+        if (auto it = services->find(program); it != services->end() && !it->second.name.empty())
+            label += " \"" + it->second.name + "\"";
+    return label;
+}
 
-std::string describePid(Pid pid, const std::map<std::uint16_t, ProgramInfo>& programs, std::optional<Pid> networkPid)
+std::string describePid(Pid pid, const std::map<std::uint16_t, ProgramInfo>& programs, std::optional<Pid> networkPid,
+                        const std::map<std::uint16_t, SdtService>* services)
 {
     if (pid == kPatPid) return "PAT";
     if (pid == kNullPid) return "null";
     if (networkPid == pid) return "NIT";
     for (const auto& [num, prog] : programs) {
-        if (prog.pmtPid == pid) return "PMT " + std::to_string(num);
+        if (prog.pmtPid == pid) {
+            std::string s = "PMT " + std::to_string(num);
+            if (services)
+                if (auto it = services->find(num); it != services->end() && !it->second.name.empty())
+                    s += " \"" + it->second.name + "\"";
+            return s;
+        }
         if (!prog.pmt) continue;
         for (const auto& es : prog.pmt->streams)
-            if (es.pid == pid) return describeStream(es) + " (prog " + std::to_string(num) + ")";
-        if (prog.pmt->pcrPid == pid) return "PCR (prog " + std::to_string(num) + ")";
+            if (es.pid == pid) return describeStream(es) + " (" + programLabel(num, services) + ")";
+        if (prog.pmt->pcrPid == pid) return "PCR (" + programLabel(num, services) + ")";
     }
     switch (pid) { // reserved DVB SI PIDs (EN 300 468)
     case 0x0001: return "CAT";

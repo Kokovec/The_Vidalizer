@@ -122,6 +122,8 @@ public:
     const std::map<std::uint16_t, ProgramInfo>& programs() const { return programs_; }
     // Changes whenever programs() does (a new PAT or PMT version).
     std::uint64_t psiVersion() const { return psiVersion_; }
+    // Service names and types from the SDT actual, by service_id (= program number).
+    const std::map<std::uint16_t, SdtService>& services() const { return services_; }
 
 private:
     struct PidState {
@@ -219,6 +221,7 @@ private:
     std::optional<Pid> networkPid_;
     std::map<std::uint16_t, ProgramInfo> programs_;
     std::uint64_t psiVersion_ = 0;
+    std::map<std::uint16_t, SdtService> services_;
     struct PendingPat {
         std::uint8_t version = 0xFF;
         std::uint8_t lastSection = 0;

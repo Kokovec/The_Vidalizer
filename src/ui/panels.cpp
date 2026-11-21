@@ -118,6 +118,13 @@ ImVec4 levelColor(spdlog::level::level_enum level)
 
 } // namespace
 
+// Bits per second over the whole analysis so far (188-byte packets).
+double App::averageBitrate(std::uint64_t packets) const
+{
+    const double s = seconds(snap_.now);
+    return s > 0 ? static_cast<double>(packets) * 188 * 8 / s : 0.0;
+}
+
 // ---------------------------------------------------------------------------
 // Input
 // ---------------------------------------------------------------------------
@@ -473,10 +480,21 @@ void App::drawOverviewPanel()
         ImGui::EndTable();
     }
 
+    const bool running = snap_.state == app::SessionState::Running;
     ImGui::SeparatorText(std::format("Programs ({})", snap_.programs.size()).c_str());
     for (const auto& [num, prog] : snap_.programs) {
-        const std::string label = std::format("Program {}###prog{}", num, num);
-        if (!ImGui::TreeNodeEx(label.c_str(), ImGuiTreeNodeFlags_DefaultOpen)) continue;
+        std::string label = std::format("Program {}", num);
+        const auto svc = snap_.services.find(num);
+        if (svc != snap_.services.end() && !svc->second.name.empty()) label += "  " + svc->second.name;
+        label += std::format("###prog{}", num);
+        const bool open = ImGui::TreeNodeEx(label.c_str(), ImGuiTreeNodeFlags_DefaultOpen);
+        if (svc != snap_.services.end()) {
+            const auto& s = svc->second;
+            ImGui::SameLine();
+            ImGui::TextDisabled("%s%s%s", s.provider.c_str(), s.provider.empty() || !s.serviceType ? "" : ", ",
+                                s.serviceType ? core::serviceTypeName(*s.serviceType) : "");
+        }
+        if (!open) continue;
         if (!prog.pmt) {
             ImGui::TextColored(kAmber, "PMT 0x%04X not received", prog.pmtPid);
             ImGui::TreePop();
@@ -491,10 +509,17 @@ void App::drawOverviewPanel()
                 ImGui::TableNextColumn();
                 ImGui::TextDisabled("0x%02X", es.streamType);
                 ImGui::TableNextColumn();
-                ImGui::TextUnformatted(core::streamTypeName(es.streamType));
+                ImGui::TextUnformatted(core::describeStream(es).c_str());
                 ImGui::TableNextColumn();
+                // While running: the last second. Afterwards: the whole analysis (bursty PIDs,
+                // like DVB-H time slicing, are often silent in any one second).
                 const auto it = snap_.pids.find(es.pid);
-                ImGui::TextUnformatted(it != snap_.pids.end() ? formatBitrate(it->second.bitrate).c_str() : "absent");
+                if (it == snap_.pids.end())
+                    ImGui::TextDisabled("absent");
+                else if (running)
+                    ImGui::TextUnformatted(formatBitrate(it->second.bitrate).c_str());
+                else
+                    ImGui::Text("%s avg", formatBitrate(averageBitrate(it->second.packets)).c_str());
             }
             ImGui::EndTable();
         }
@@ -519,6 +544,8 @@ void App::drawTr101290Panel()
     // 2.4 only applies to constant-bitrate streams: say so instead of showing a green 0.
     const bool accuracyMeasured = std::any_of(snap_.pids.begin(), snap_.pids.end(),
                                               [](const auto& kv) { return kv.second.pcrAccuracyNs.has_value(); });
+    const bool anyPcr =
+        std::any_of(snap_.pids.begin(), snap_.pids.end(), [](const auto& kv) { return kv.second.pcrCount > 0; });
     const ImGuiTableFlags flags = ImGuiTableFlags_RowBg | ImGuiTableFlags_BordersInnerH | ImGuiTableFlags_SizingFixedFit;
     for (int priority = 1; priority <= 3; ++priority) {
         static const char* kTitles[] = {"", "Priority 1", "Priority 2", "Priority 3 (DVB SI)"};
@@ -571,9 +598,14 @@ void App::drawTr101290Panel()
             if (stats.count)
                 ImGui::TextColored(color, "%llu", static_cast<unsigned long long>(stats.count));
             else if (notApplicable) {
-                ImGui::TextDisabled("n/a (VBR)");
-                ImGui::SetItemTooltip("No PCR PID looked constant-bitrate, so PCR accuracy can't be judged:\n"
-                                      "in a variable-bitrate stream a PCR's position says nothing about its time.");
+                if (anyPcr) {
+                    ImGui::TextDisabled("n/a (VBR)");
+                    ImGui::SetItemTooltip("No PCR PID looked constant-bitrate, so PCR accuracy can't be judged:\n"
+                                          "in a variable-bitrate stream a PCR's position says nothing about its time.");
+                } else {
+                    ImGui::TextDisabled("n/a (no PCR)");
+                    ImGui::SetItemTooltip("The stream carries no PCR, so there is nothing to judge.");
+                }
             } else
                 ImGui::TextDisabled("0");
             ImGui::TableNextColumn();
@@ -598,7 +630,7 @@ void App::drawPidPanel()
         return;
     }
 
-    enum Col { CPid, CDesc, CPackets, CRate, CShare, CCc, CTei, CScr, CPcr, CCrc, CCount };
+    enum Col { CPid, CDesc, CPackets, CRate, CAvg, CShare, CCc, CTei, CScr, CPcr, CCrc, CCount };
     struct Row {
         Pid pid;
         std::string desc;
@@ -606,7 +638,7 @@ void App::drawPidPanel()
     };
     std::vector<Row> rows;
     rows.reserve(snap_.pids.size());
-    for (const auto& [pid, s] : snap_.pids) rows.push_back({pid, core::describePid(pid, snap_.programs, snap_.networkPid), &s});
+    for (const auto& [pid, s] : snap_.pids) rows.push_back({pid, core::describePid(pid, snap_.programs, snap_.networkPid, &snap_.services), &s});
 
     const ImGuiTableFlags flags = ImGuiTableFlags_Sortable | ImGuiTableFlags_RowBg | ImGuiTableFlags_BordersInnerV |
                                   ImGuiTableFlags_Resizable | ImGuiTableFlags_ScrollX | ImGuiTableFlags_ScrollY |
@@ -618,6 +650,7 @@ void App::drawPidPanel()
                                 ImGui::CalcTextSize("MPEG-2 Video (prog 65535)").x, CDesc);
         ImGui::TableSetupColumn("Packets", 0, 0, CPackets);
         ImGui::TableSetupColumn("Bitrate", 0, 0, CRate);
+        ImGui::TableSetupColumn("Average", 0, 0, CAvg);
         ImGui::TableSetupColumn("%", 0, 0, CShare);
         ImGui::TableSetupColumn("CC err", 0, 0, CCc);
         ImGui::TableSetupColumn("TEI", 0, 0, CTei);
@@ -632,6 +665,7 @@ void App::drawPidPanel()
                 switch (spec.ColumnUserID) {
                 case CPackets: return static_cast<double>(r.s->packets);
                 case CRate: return r.s->bitrate;
+                case CAvg: return static_cast<double>(r.s->packets);
                 case CShare: return static_cast<double>(r.s->packets);
                 case CCc: return static_cast<double>(r.s->ccErrors);
                 case CTei: return static_cast<double>(r.s->transportErrors);
@@ -667,6 +701,8 @@ void App::drawPidPanel()
             ImGui::Text("%llu", static_cast<unsigned long long>(s.packets));
             ImGui::TableNextColumn();
             ImGui::TextUnformatted(formatBitrate(s.bitrate).c_str());
+            ImGui::TableNextColumn();
+            ImGui::TextUnformatted(formatBitrate(averageBitrate(s.packets)).c_str());
             ImGui::TableNextColumn();
             ImGui::Text("%.2f", 100.0 * static_cast<double>(s.packets) / static_cast<double>(snap_.totalPackets));
             ImGui::TableNextColumn();
@@ -712,16 +748,86 @@ void App::drawAlarmsPanel()
         ImGui::EndTable();
     }
 
-    ImGui::SeparatorText(std::format("History ({})", alarmHistory_.size()).c_str());
+    ImGui::Spacing();
+    if (!ImGui::BeginTabBar("alarmTabs")) {
+        ImGui::End();
+        return;
+    }
+    const ImGuiTableFlags flags = ImGuiTableFlags_RowBg | ImGuiTableFlags_ScrollY | ImGuiTableFlags_BordersInnerV |
+                                  ImGuiTableFlags_Resizable | ImGuiTableFlags_SizingFixedFit;
+    auto width = [](const char* sample) { return ImGui::CalcTextSize(sample).x; };
+
+    // Every error occurrence, not just alarm changes.
+    const std::string errorsTab = std::format("All errors ({})###errors", errorHistory_.size());
+    if (ImGui::BeginTabItem(errorsTab.c_str())) {
+        // Filter by indicator (only those with errors are offered).
+        const char* current = errorFilter_ < 0 ? "All indicators" : core::kIndicatorInfo[static_cast<std::size_t>(errorFilter_)].name;
+        ImGui::SetNextItemWidth(width("PCR_discontinuity_indicator_error (000000)") + ImGui::GetFrameHeight());
+        if (ImGui::BeginCombo("##errfilter", current)) {
+            if (ImGui::Selectable("All indicators", errorFilter_ < 0)) errorFilter_ = -1;
+            for (std::size_t i = 0; i < core::kIndicatorCount; ++i) {
+                if (snap_.indicators[i].count == 0) continue;
+                const std::string label = std::format("{} {} ({})", core::kIndicatorInfo[i].id, core::kIndicatorInfo[i].name,
+                                                      snap_.indicators[i].count);
+                if (ImGui::Selectable(label.c_str(), errorFilter_ == static_cast<int>(i))) errorFilter_ = static_cast<int>(i);
+            }
+            ImGui::EndCombo();
+        }
+        ImGui::SameLine();
+        ImGui::Checkbox("Auto-scroll##err", &errorsAutoScroll_);
+        ImGui::SameLine();
+        if (ImGui::Button("Clear##err")) errorHistory_.clear();
+        if (errorHistory_.size() >= kMaxErrorHistory) {
+            ImGui::SameLine();
+            ImGui::TextDisabled("(the last %zu are kept; counts in TR 101 290 are complete)", kMaxErrorHistory);
+        }
+
+        std::vector<std::size_t> rows;
+        rows.reserve(errorHistory_.size());
+        for (std::size_t i = 0; i < errorHistory_.size(); ++i)
+            if (errorFilter_ < 0 || static_cast<int>(errorHistory_[i].indicator) == errorFilter_) rows.push_back(i);
+
+        if (ImGui::BeginTable("errors", 4, flags)) {
+            ImGui::TableSetupScrollFreeze(0, 1);
+            ImGui::TableSetupColumn("Stream time", ImGuiTableColumnFlags_WidthFixed, width("00:00:00.000"));
+            ImGui::TableSetupColumn("Indicator", ImGuiTableColumnFlags_WidthFixed, width("2.3b PCR_discontinuity_indicator_error"));
+            ImGui::TableSetupColumn("PID", ImGuiTableColumnFlags_WidthFixed, width("0x0000"));
+            ImGui::TableSetupColumn("Detail", ImGuiTableColumnFlags_WidthStretch);
+            ImGui::TableHeadersRow();
+            ImGuiListClipper clipper;
+            clipper.Begin(static_cast<int>(rows.size()));
+            while (clipper.Step()) {
+                for (int r = clipper.DisplayStart; r < clipper.DisplayEnd; ++r) {
+                    const auto& e = errorHistory_[rows[static_cast<std::size_t>(r)]];
+                    ImGui::TableNextRow();
+                    ImGui::TableNextColumn();
+                    ImGui::TextUnformatted(formatTime(e.time).c_str());
+                    ImGui::TableNextColumn();
+                    ImGui::Text("%s %s", core::info(e.indicator).id, core::info(e.indicator).name);
+                    ImGui::TableNextColumn();
+                    ImGui::TextUnformatted(pidText(e.pid).c_str());
+                    ImGui::TableNextColumn();
+                    ImGui::TextUnformatted(e.detail.c_str());
+                }
+            }
+            if (errorsAutoScroll_ && ImGui::GetScrollY() >= ImGui::GetScrollMaxY()) ImGui::SetScrollHereY(1.0f);
+            ImGui::EndTable();
+        }
+        ImGui::EndTabItem();
+    }
+
+    const std::string historyTab = std::format("Alarm history ({})###history", alarmHistory_.size());
+    if (!ImGui::BeginTabItem(historyTab.c_str())) {
+        ImGui::EndTabBar();
+        ImGui::End();
+        return;
+    }
     ImGui::Checkbox("Auto-scroll", &alarmsAutoScroll_);
     ImGui::SameLine();
     if (ImGui::Button("Clear")) alarmHistory_.clear();
 
-    const ImGuiTableFlags flags = ImGuiTableFlags_RowBg | ImGuiTableFlags_ScrollY | ImGuiTableFlags_BordersInnerV |
-                                  ImGuiTableFlags_Resizable | ImGuiTableFlags_SizingFixedFit;
     if (ImGui::BeginTable("history", 5, flags)) {
         // Fixed widths from sample text: auto-fit would only see the rows visible on the first frame.
-        auto width = [](const char* sample) { return ImGui::CalcTextSize(sample).x; };
         ImGui::TableSetupScrollFreeze(0, 1);
         ImGui::TableSetupColumn("Stream time", ImGuiTableColumnFlags_WidthFixed, width("00:00:00.000"));
         ImGui::TableSetupColumn("Event", ImGuiTableColumnFlags_WidthFixed, width("RAISE"));
@@ -756,6 +862,8 @@ void App::drawAlarmsPanel()
         if (alarmsAutoScroll_ && ImGui::GetScrollY() >= ImGui::GetScrollMaxY()) ImGui::SetScrollHereY(1.0f);
         ImGui::EndTable();
     }
+    ImGui::EndTabItem();
+    ImGui::EndTabBar();
     ImGui::End();
 }
 
@@ -781,7 +889,7 @@ void App::drawBitratePanel()
         ImPlot::PlotLine("Total", sampleTimes_.data(), sampleTotal_.data(), n);
         if (plotPerPid_) {
             for (const auto& [pid, series] : samplePids_) {
-                std::string desc = core::describePid(pid, snap_.programs, snap_.networkPid);
+                std::string desc = core::describePid(pid, snap_.programs, snap_.networkPid, &snap_.services);
                 const std::string label = std::format("0x{:04X} {}", pid, desc);
                 ImPlot::PlotLine(label.c_str(), sampleTimes_.data(), series.data(), n);
             }
@@ -860,9 +968,9 @@ void App::drawVideoPanel()
             for (const auto& es : prog.pmt->streams)
                 if (video::codecForStreamType(es.streamType) != video::Codec::None)
                     options.push_back({es.pid, es.streamType, num});
-    auto optionLabel = [](const Option& o) {
-        return std::format("0x{:04X}  {}  (program {})", o.pid, video::codecName(video::codecForStreamType(o.type)),
-                           o.program);
+    auto optionLabel = [this](const Option& o) {
+        return std::format("0x{:04X}  {}  ({})", o.pid, video::codecName(video::codecForStreamType(o.type)),
+                           core::programLabel(o.program, &snap_.services));
     };
     std::string current = "Auto";
     if (videoPid_)

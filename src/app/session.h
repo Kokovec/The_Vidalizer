@@ -48,6 +48,7 @@ struct Snapshot {
     std::vector<core::ActiveAlarm> activeAlarms;
     std::map<core::Pid, core::PidStats> pids;
     std::map<std::uint16_t, core::ProgramInfo> programs;
+    std::map<std::uint16_t, core::SdtService> services; // from the SDT actual
 
     std::optional<core::UdpStats> network; // set for UDP/RTP inputs
     std::optional<core::SrtStats> srt;     // set for SRT inputs
@@ -101,6 +102,10 @@ public:
 
     // Move out alarm transitions / bitrate samples produced since the last call.
     void drainAlarms(std::vector<core::AlarmEvent>& out);
+    // Every error occurrence (not just alarm changes), oldest first; at most the last
+    // kMaxPendingErrors are kept if the caller falls behind.
+    void drainErrors(std::vector<core::ErrorEvent>& out);
+    static constexpr std::size_t kMaxPendingErrors = 100000;
     void drainBitrateSamples(std::vector<BitrateSample>& out);
     void drainClips(std::vector<core::CaptureClip>& out);
 
@@ -123,6 +128,7 @@ private:
     std::optional<core::SrtStats> srt_;
     std::string timeBase_;
     std::deque<core::AlarmEvent> pendingAlarms_;
+    std::deque<core::ErrorEvent> pendingErrors_;
     std::deque<BitrateSample> pendingSamples_;
     std::optional<core::CaptureOptions> captureOptions_;
     std::unique_ptr<core::ErrorCapture> capture_;

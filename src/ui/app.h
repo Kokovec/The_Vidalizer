@@ -74,6 +74,7 @@ private:
     void drawLogPanel();
     void drawVideoPanel();
     void drawCapturesPanel();
+    double averageBitrate(std::uint64_t packets) const; // over the whole analysis so far
 
     SDL_Window* window_ = nullptr;
     SDL_Renderer* renderer_ = nullptr;
@@ -165,6 +166,11 @@ private:
     // Alarm history (drained from the session)
     std::vector<core::AlarmEvent> alarmHistory_;
     bool alarmsAutoScroll_ = true;
+    // Every error occurrence (drained from the session), newest last
+    static constexpr std::size_t kMaxErrorHistory = 50000;
+    std::vector<core::ErrorEvent> errorHistory_;
+    bool errorsAutoScroll_ = true;
+    int errorFilter_ = -1; // index of an Indicator, or -1 for all
 
     // Bitrate history: one entry per sample, per-PID series aligned with times
     std::vector<double> sampleTimes_;
