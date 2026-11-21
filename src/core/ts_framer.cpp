@@ -70,6 +70,9 @@ void TsFramer::push(std::span<const std::uint8_t> data)
                 listener_.onSyncLost();
                 ++pos; // start hunting just past this corrupted packet start
             } else {
+                // Still in sync: only the sync byte is damaged, the packet is in its
+                // slot. Analyze it, or its PID would show a false CC error too.
+                listener_.onPacket(std::span(buf_).subspan(pos, kTsPacketSize));
                 pos += packetSize_;
             }
         }

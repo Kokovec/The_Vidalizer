@@ -104,7 +104,21 @@ TEST_CASE("1.2 Sync_byte_error: a single corrupted sync byte does not lose sync"
     const Analyzer a = run(packets);
     CHECK(count(a, Indicator::SyncByteError) == 1);
     CHECK(count(a, Indicator::TsSyncLoss) == 0);
-    CHECK(a.totalPackets() == packets.size() - 1);
+    CHECK(a.totalPackets() == packets.size()); // still analyzed: only its first byte is wrong
+    CHECK(totalErrors(a) == 1);
+}
+
+TEST_CASE("1.2 Sync_byte_error on a data packet doesn't also make a CC error")
+{
+    auto packets = makeStream(spts(1000));
+    const std::size_t i = findPacket(packets, 0x101, 2000); // video, with CC
+    packets[i][0] = 0x00;
+    const Analyzer a = run(packets);
+    CHECK(count(a, Indicator::SyncByteError) == 1);
+    CHECK(count(a, Indicator::ContinuityCountError) == 0);
+    CHECK(count(a, Indicator::TsSyncLoss) == 0);
+    CHECK(a.pids().at(0x101).packets == static_cast<std::uint64_t>(std::count_if(
+                                            packets.begin(), packets.end(), [](const Packet& p) { return pidOf(p) == 0x101; })));
     CHECK(totalErrors(a) == 1);
 }
 
@@ -119,7 +133,8 @@ TEST_CASE("1.1 TS_sync_loss: two corrupted sync bytes lose sync; it is regained"
     CHECK(count(a, Indicator::SyncByteError) == 2);
     CHECK(count(a, Indicator::ContinuityCountError) == 0);
     CHECK(a.inSync());
-    CHECK(a.totalPackets() == packets.size() - 2);
+    // The first corrupted packet is still analyzed (sync not yet lost); the second isn't.
+    CHECK(a.totalPackets() == packets.size() - 1);
 }
 
 TEST_CASE("1.4 Continuity_count_error")

@@ -18,7 +18,7 @@ The first build of each preset also builds FFmpeg (a few minutes); it needs MSYS
 
 ## Layout
 - `src/core/`: the analysis engine (`vidalizer_core` static lib). It must not depend on UI code.
-  - `ts_framer`: byte stream → packets. Detects 188/204-byte packets; sync lock after 5 good sync bytes, sync loss after 2 bad.
+  - `ts_framer`: byte stream → packets. Detects 188/204-byte packets; sync lock after 5 good sync bytes, sync loss after 2 bad. A packet with a single bad sync byte while locked is still delivered (only its first byte is damaged), so it doesn't also cause a CC error.
   - `ts_packet`: header and adaptation field parsing, including PCR.
   - `section`: PSI section reassembly. `psi`: PAT/PMT parsing and CRC checks.
   - `pcr_clock`: stream time from the first PCR PID, extrapolated between PCRs from the last interval's packet rate. Used to time files read faster than real time. The extrapolation stops where the next PCR is due (one interval on), because in VBR streams (ffmpeg's default) the rate swings 50x between intervals and once ran the clock ahead into false PAT/PMT errors. If the PCR is over 1 s overdue (`kLatePcr`) the clock runs on, so a stopped PCR still lets timeouts fire.
