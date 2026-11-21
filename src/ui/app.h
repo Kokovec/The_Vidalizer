@@ -111,6 +111,7 @@ private:
     bool rerunNoCapture_ = false;      // Run again of a file already captured into this folder
     std::string captureOffReason_;     // why the current analysis isn't capturing
     std::vector<core::CaptureClip> clips_;
+    std::chrono::steady_clock::time_point lastClipCheck_{}; // when the files were last checked
 
     // Analysis
     app::Session session_;

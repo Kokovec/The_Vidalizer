@@ -490,6 +490,18 @@ void App::pollSession()
     if (clips_.size() > 1000)
         clips_.erase(clips_.begin(), clips_.begin() + static_cast<std::ptrdiff_t>(clips_.size() - 1000));
 
+    // Clips deleted (or moved) outside the app drop off the list; checked once a second.
+    if (!clips_.empty() && now - lastClipCheck_ >= std::chrono::seconds(1)) {
+        lastClipCheck_ = now;
+        const auto before = clips_.size();
+        std::erase_if(clips_, [](const core::CaptureClip& c) {
+            std::error_code ec;
+            return c.error.empty() && !std::filesystem::exists(c.path, ec) && !ec;
+        });
+        if (clips_.size() != before)
+            uiLog()->debug("{} captured clip(s) no longer in the folder; removed from the list", before - clips_.size());
+    }
+
     session_.drainAlarms(alarmHistory_);
     if (alarmHistory_.size() > kMaxAlarmHistory)
         alarmHistory_.erase(alarmHistory_.begin(),
