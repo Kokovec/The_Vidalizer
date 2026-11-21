@@ -43,10 +43,35 @@ struct IndicatorStats {
     std::optional<Time> lastTime;
 };
 
+// One detected error (every occurrence).
 struct ErrorEvent {
     Time time{0};
     Indicator indicator{};
     std::optional<Pid> pid;
+    std::string detail;
+};
+
+// An alarm is the state of one indicator (+ PID): raised by the first error,
+// cleared when the condition ends or after a quiet period.
+enum class AlarmTransition : std::uint8_t { Raised, Cleared };
+
+struct AlarmEvent {
+    AlarmTransition transition{};
+    Indicator indicator{};
+    std::optional<Pid> pid;
+    Time time{0};        // when this transition happened
+    Time raisedAt{0};    // when the alarm was raised
+    Time lastError{0};   // time of the most recent error
+    std::uint64_t errors = 0; // errors counted while the alarm was active
+    std::string detail;  // the first error's detail
+};
+
+struct ActiveAlarm {
+    Indicator indicator{};
+    std::optional<Pid> pid;
+    Time raisedAt{0};
+    Time lastError{0};
+    std::uint64_t errors = 0;
     std::string detail;
 };
 

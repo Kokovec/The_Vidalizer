@@ -22,7 +22,10 @@ void Analyzer::feed(std::span<const std::uint8_t> bytes, Time arrival)
 // Framing / sync (1.1, 1.2)
 // ---------------------------------------------------------------------------
 
-void Analyzer::onSyncAcquired(std::size_t) {}
+void Analyzer::onSyncAcquired(std::size_t)
+{
+    clearCondition(Indicator::TsSyncLoss, std::nullopt);
+}
 
 void Analyzer::onSyncByteError()
 {
@@ -31,7 +34,7 @@ void Analyzer::onSyncByteError()
 
 void Analyzer::onSyncLost()
 {
-    raise(Indicator::TsSyncLoss, std::nullopt, "2 consecutive corrupted sync bytes");
+    raise(Indicator::TsSyncLoss, std::nullopt, "2 consecutive corrupted sync bytes", ErrorKind::Condition);
     // Continuity can't be judged across a sync loss.
     for (auto& [pid, st] : pidState_) {
         st.lastCc = -1;
@@ -86,8 +89,10 @@ void Analyzer::onPacket(std::span<const std::uint8_t> raw)
             raise(Indicator::PmtError, p.pid, "PMT PID is scrambled");
     }
 
-    if (auto d = pidDeadlines_.find(p.pid); d != pidDeadlines_.end())
+    if (auto d = pidDeadlines_.find(p.pid); d != pidDeadlines_.end()) {
         d->second = now_ + options_.pidTimeout;
+        if (!alarms_.empty()) clearCondition(Indicator::PidError, p.pid);
+    }
 
     if ((p.pid == kPatPid || pmtPid) && cc != CcResult::Duplicate && !p.malformed &&
         p.scrambling == 0 && !p.transportError) {
@@ -156,12 +161,14 @@ void Analyzer::onSection(Pid pid, std::span<const std::uint8_t> section)
             return;
         }
         patDeadline_ = now_ + options_.patInterval;
+        clearCondition(Indicator::PatError, kPatPid);
         handlePat(section, *h);
         return;
     }
 
     if (isPmtPid(pid) && h->tableId == 0x02) {
         pmtDeadlines_[pid] = now_ + options_.pmtInterval;
+        clearCondition(Indicator::PmtError, pid);
         if (h->currentNext) handlePmt(pid, section);
     }
 }
@@ -252,22 +259,25 @@ void Analyzer::checkTimers()
 {
     if (now_ > patDeadline_) {
         raise(Indicator::PatError, kPatPid,
-              std::format("no PAT for more than {} ms", toMs(options_.patInterval)));
+              std::format("no PAT for more than {} ms", toMs(options_.patInterval)), ErrorKind::Condition);
         patDeadline_ = now_ + options_.patInterval;
     }
     for (auto& [pid, deadline] : pmtDeadlines_) {
         if (now_ > deadline) {
-            raise(Indicator::PmtError, pid, std::format("no PMT for more than {} ms", toMs(options_.pmtInterval)));
+            raise(Indicator::PmtError, pid, std::format("no PMT for more than {} ms", toMs(options_.pmtInterval)),
+                  ErrorKind::Condition);
             deadline = now_ + options_.pmtInterval;
         }
     }
     for (auto& [pid, deadline] : pidDeadlines_) {
         if (now_ > deadline) {
             raise(Indicator::PidError, pid,
-                  std::format("referenced PID absent for more than {} ms", toMs(options_.pidTimeout)));
+                  std::format("referenced PID absent for more than {} ms", toMs(options_.pidTimeout)),
+                  ErrorKind::Condition);
             deadline = now_ + options_.pidTimeout;
         }
     }
+    expireAlarms();
 }
 
 void Analyzer::updateBitrates()
@@ -283,13 +293,95 @@ void Analyzer::updateBitrates()
     windowStart_ = now_;
 }
 
-void Analyzer::raise(Indicator i, std::optional<Pid> pid, std::string detail)
+// ---------------------------------------------------------------------------
+// Errors and alarms
+// ---------------------------------------------------------------------------
+
+void Analyzer::raise(Indicator i, std::optional<Pid> pid, std::string detail, ErrorKind kind)
 {
     auto& s = indicators_[static_cast<std::size_t>(i)];
     ++s.count;
     s.lastTime = now_;
+
+    const AlarmKey key = alarmKey(i, pid);
+    auto [it, raised] = alarms_.try_emplace(key);
+    AlarmState& alarm = it->second;
+    if (raised) {
+        alarm.raisedAt = now_;
+        alarm.detail = detail;
+    }
+    alarm.lastError = now_;
+    ++alarm.errors;
+    if (kind == ErrorKind::Condition)
+        alarm.conditionActive = true;
+    else
+        alarm.lastEventError = now_;
+
+    if (raised) emitAlarm(AlarmTransition::Raised, key, alarm);
+
     events_.push_back({now_, i, pid, std::move(detail)});
+    if (onError_) onError_(events_.back());
     while (events_.size() > options_.maxEvents) events_.pop_front();
+}
+
+// The condition behind an alarm has ended (PAT arrived, sync regained, ...). The
+// alarm clears now unless a one-off error on the same key is still within its hold time.
+void Analyzer::clearCondition(Indicator i, std::optional<Pid> pid)
+{
+    auto it = alarms_.find(alarmKey(i, pid));
+    if (it == alarms_.end()) return;
+    AlarmState& alarm = it->second;
+    alarm.conditionActive = false;
+    if (!alarm.lastEventError || now_ - *alarm.lastEventError >= options_.alarmClearDelay) {
+        emitAlarm(AlarmTransition::Cleared, it->first, alarm);
+        alarms_.erase(it);
+    }
+}
+
+void Analyzer::expireAlarms()
+{
+    for (auto it = alarms_.begin(); it != alarms_.end();) {
+        const AlarmState& alarm = it->second;
+        if (!alarm.conditionActive && alarm.lastEventError &&
+            now_ - *alarm.lastEventError >= options_.alarmClearDelay) {
+            emitAlarm(AlarmTransition::Cleared, it->first, alarm);
+            it = alarms_.erase(it);
+        } else {
+            ++it;
+        }
+    }
+}
+
+void Analyzer::emitAlarm(AlarmTransition t, const AlarmKey& key, const AlarmState& st)
+{
+    if (!onAlarm_) return;
+    AlarmEvent ev;
+    ev.transition = t;
+    ev.indicator = key.first;
+    if (key.second >= 0) ev.pid = static_cast<Pid>(key.second);
+    ev.time = now_;
+    ev.raisedAt = st.raisedAt;
+    ev.lastError = st.lastError;
+    ev.errors = st.errors;
+    ev.detail = st.detail;
+    onAlarm_(ev);
+}
+
+std::vector<ActiveAlarm> Analyzer::activeAlarms() const
+{
+    std::vector<ActiveAlarm> out;
+    out.reserve(alarms_.size());
+    for (const auto& [key, st] : alarms_) {
+        ActiveAlarm a;
+        a.indicator = key.first;
+        if (key.second >= 0) a.pid = static_cast<Pid>(key.second);
+        a.raisedAt = st.raisedAt;
+        a.lastError = st.lastError;
+        a.errors = st.errors;
+        a.detail = st.detail;
+        out.push_back(std::move(a));
+    }
+    return out;
 }
 
 } // namespace vid::core

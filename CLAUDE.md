@@ -8,7 +8,7 @@ cmake --preset mingw-debug
 cmake --build --preset mingw-debug
 ctest --preset mingw-debug                      # unit tests
 build\debug\vidalizer.exe                       # GUI
-build\debug\vidalizer-cli.exe [--realtime] [--events N] file.ts   # text report
+build\debug\vidalizer-cli.exe [--realtime] [--log alarms.jsonl] [--quiet] [--events N] file.ts   # live alarms + report
 ```
 Release: use the `mingw-release` preset (output in `build\release`).
 
@@ -20,6 +20,7 @@ Release: use the `mingw-release` preset (output in `build\release`).
   - `pcr_clock`: stream time from the first PCR PID, extrapolated between PCRs. Used to time files read faster than real time.
   - `analyzer`: per-PID counters, bitrates, PSI state, TR 101 290 Priority 1 checks (1.1–1.6) and an event log. Single-threaded.
   - `file_input`: file reading, with optional pacing at the PCR rate.
+  - `alarm_log`: writes alarm transitions to a JSON-lines file, one object per line, flushed after each line.
 - `src/ui/`: ImGui app. Not yet connected to the core.
 - `src/cli/`: `vidalizer-cli`, a headless report tool.
 - `tests/`: doctest unit tests. `ts_builder.h` builds synthetic streams (PAT, PMT, PCR, nulls) to inject faults into.
@@ -49,6 +50,10 @@ Streaming video analyzer with a GUI:
   - 1.3 and 1.5 use the PAT_error_2 and PMT_error_2 rules: a 0.5 s limit, wrong table_id on PID 0, and scrambling.
   - 1.6 watches the elementary-stream and PCR PIDs listed in the PMTs, with a 5 s timeout by default.
   - A timeout error repeats once per interval while the condition lasts. Sections with a bad CRC don't count as received; they're counted per PID for 2.2 later.
+- Alarms: each error is an `ErrorEvent`. Alarms are tracked per indicator and PID, and their raise/clear changes are `AlarmEvent`s. Both are delivered through callbacks called synchronously inside `feed()`.
+  - Condition alarms clear when the condition ends: sync regained, PAT or PMT received, or a packet seen on the missing PID.
+  - One-off alarms (CC, sync byte, wrong table_id, scrambled PSI) clear after `alarmClearDelay` (default 1 s) with no repeat.
+  - Plan: logging is layered on these callbacks: the JSON-lines log now, then spdlog for app diagnostics, SQLite history, a Prometheus endpoint, and syslog/SNMP.
 - Tests: synthetic streams for unit tests. For checks on real captures, generate files with ffmpeg (`C:\ffmpeg\bin`), using `-f mpegts -muxrate`, with `-program` for MPTS.
 
 ## Status

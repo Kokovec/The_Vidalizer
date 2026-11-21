@@ -8,9 +8,11 @@
 
 #include <array>
 #include <deque>
+#include <functional>
 #include <map>
 #include <optional>
 #include <span>
+#include <vector>
 
 namespace vid::core {
 
@@ -27,6 +29,7 @@ struct AnalyzerOptions {
     Time pmtInterval = 500ms;  // 1.5: max gap between PMT sections on each PMT PID
     Time pidTimeout = 5s;      // 1.6: "user specified period" for referenced PIDs
     Time bitrateWindow = 1s;
+    Time alarmClearDelay = 1s; // one-off errors (CC, sync byte, ...) clear after this long without a repeat
     std::size_t maxEvents = 10000; // oldest error events are dropped beyond this
 };
 
@@ -53,10 +56,19 @@ struct ProgramInfo {
 // Single-threaded MPEG-TS analysis engine: feed raw bytes, read results.
 class Analyzer : private FramerListener {
 public:
+    using ErrorCallback = std::function<void(const ErrorEvent&)>;
+    using AlarmCallback = std::function<void(const AlarmEvent&)>;
+
     explicit Analyzer(AnalyzerOptions options = {});
 
     // Raw bytes from any input. `arrival` is used only with ClockSource::Arrival.
     void feed(std::span<const std::uint8_t> bytes, Time arrival = Time{0});
+
+    // Called synchronously from feed(), on the feeding thread.
+    void setErrorCallback(ErrorCallback cb) { onError_ = std::move(cb); }
+    void setAlarmCallback(AlarmCallback cb) { onAlarm_ = std::move(cb); }
+
+    std::vector<ActiveAlarm> activeAlarms() const;
 
     const AnalyzerOptions& options() const { return options_; }
     Time now() const { return now_; }
@@ -98,8 +110,24 @@ private:
     void rebuildPidDeadlines();
     void checkTimers();
     void updateBitrates();
-    void raise(Indicator i, std::optional<Pid> pid, std::string detail);
+    // Event errors are one-off; condition errors stay active until clearCondition().
+    enum class ErrorKind { Event, Condition };
+    void raise(Indicator i, std::optional<Pid> pid, std::string detail, ErrorKind kind = ErrorKind::Event);
+    void clearCondition(Indicator i, std::optional<Pid> pid);
+    void expireAlarms();
     bool isPmtPid(Pid pid) const { return pmtDeadlines_.contains(pid); }
+
+    struct AlarmState {
+        Time raisedAt{0};
+        Time lastError{0};
+        std::optional<Time> lastEventError; // most recent Event-kind error
+        bool conditionActive = false;
+        std::uint64_t errors = 0;
+        std::string detail;
+    };
+    using AlarmKey = std::pair<Indicator, int>; // pid, or -1 for stream-wide
+    static AlarmKey alarmKey(Indicator i, std::optional<Pid> pid) { return {i, pid ? int{*pid} : -1}; }
+    void emitAlarm(AlarmTransition t, const AlarmKey& key, const AlarmState& st);
 
     AnalyzerOptions options_;
     TsFramer framer_;
@@ -111,6 +139,9 @@ private:
 
     std::array<IndicatorStats, kIndicatorCount> indicators_{};
     std::deque<ErrorEvent> events_;
+    std::map<AlarmKey, AlarmState> alarms_; // active alarms only
+    ErrorCallback onError_;
+    AlarmCallback onAlarm_;
 
     std::map<Pid, PidStats> pidStats_;
     std::map<Pid, PidState> pidState_;

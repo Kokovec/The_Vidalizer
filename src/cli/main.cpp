@@ -1,4 +1,5 @@
 // vidalizer-cli: analyze a TS file and print a text report.
+#include "core/alarm_log.h"
 #include "core/analyzer.h"
 #include "core/file_input.h"
 
@@ -14,12 +15,28 @@ namespace {
 
 void usage()
 {
-    std::puts("usage: vidalizer-cli [--realtime] [--events N] <file.ts>\n"
+    std::puts("usage: vidalizer-cli [--realtime] [--log FILE] [--quiet] [--events N] <file.ts>\n"
               "  --realtime   pace reading at the stream's PCR rate\n"
-              "  --events N   print up to N error events (default 20)");
+              "  --log FILE   append alarm raise/clear events to FILE as JSON lines\n"
+              "  --quiet      don't print alarms live while analyzing\n"
+              "  --events N   after the report, list the first N individual errors (default 0)");
 }
 
 double seconds(Time t) { return std::chrono::duration<double>(t).count(); }
+
+void printAlarm(const AlarmEvent& e)
+{
+    const bool raised = e.transition == AlarmTransition::Raised;
+    std::printf("%10.3f s  %-5s %s %-22s", seconds(e.time), raised ? "RAISE" : "CLEAR", info(e.indicator).id,
+                info(e.indicator).name);
+    if (e.pid) std::printf(" PID 0x%04X", *e.pid);
+    if (raised)
+        std::printf("  %s\n", e.detail.c_str());
+    else
+        std::printf("  (%llu error%s over %.3f s)\n", static_cast<unsigned long long>(e.errors),
+                    e.errors == 1 ? "" : "s", seconds(e.time - e.raisedAt));
+    std::fflush(stdout);
+}
 
 std::string pidLabel(const Analyzer& a, Pid pid)
 {
@@ -88,6 +105,17 @@ void printReport(const Analyzer& a, std::size_t maxEvents)
                     static_cast<unsigned long long>(st.count), st.count ? "FAIL" : "ok");
     }
 
+    const auto active = a.activeAlarms();
+    if (!active.empty()) {
+        std::printf("\nAlarms still active at end (%zu)\n", active.size());
+        for (const auto& al : active) {
+            std::printf("  %s %-22s", info(al.indicator).id, info(al.indicator).name);
+            if (al.pid) std::printf(" PID 0x%04X", *al.pid);
+            std::printf("  since %.3f s, %llu errors  %s\n", seconds(al.raisedAt),
+                        static_cast<unsigned long long>(al.errors), al.detail.c_str());
+        }
+    }
+
     if (maxEvents && !a.events().empty()) {
         std::printf("\nEvents (first %zu of %zu)\n", std::min(maxEvents, a.events().size()), a.events().size());
         std::size_t n = 0;
@@ -105,13 +133,19 @@ void printReport(const Analyzer& a, std::size_t maxEvents)
 int main(int argc, char** argv)
 {
     FileRunOptions runOptions;
-    std::size_t maxEvents = 20;
+    std::size_t maxEvents = 0;
+    bool quiet = false;
+    const char* logPath = nullptr;
     const char* path = nullptr;
 
     for (int i = 1; i < argc; ++i) {
         const std::string_view arg = argv[i];
         if (arg == "--realtime") {
             runOptions.realtime = true;
+        } else if (arg == "--quiet") {
+            quiet = true;
+        } else if (arg == "--log" && i + 1 < argc) {
+            logPath = argv[++i];
         } else if (arg == "--events" && i + 1 < argc) {
             maxEvents = std::strtoul(argv[++i], nullptr, 10);
         } else if (arg == "-h" || arg == "--help") {
@@ -136,8 +170,20 @@ int main(int argc, char** argv)
         return 1;
     }
 
+    AlarmLogWriter log;
+    if (logPath && !log.open(logPath, &error)) {
+        std::fprintf(stderr, "%s\n", error.c_str());
+        return 1;
+    }
+
     Analyzer analyzer;
+    analyzer.setAlarmCallback([&](const AlarmEvent& e) {
+        if (!quiet) printAlarm(e);
+        if (log.isOpen()) log.write(e);
+    });
+    if (!quiet) std::puts("Alarms:");
     runFile(input, analyzer, runOptions);
+    if (!quiet) std::puts("");
     printReport(analyzer, maxEvents);
     return 0;
 }

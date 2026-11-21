@@ -71,6 +71,7 @@ endfunction()
 # Analysis engine (no UI dependencies)
 # ---------------------------------------------------------------------------
 add_library(vidalizer_core STATIC
+  src/core/alarm_log.cpp
   src/core/analyzer.cpp
   src/core/crc32.cpp
   src/core/file_input.cpp
@@ -121,6 +122,7 @@ if(VIDALIZER_BUILD_TESTS)
 
   enable_testing()
   add_executable(vidalizer_tests
+    tests/test_alarms.cpp
     tests/test_main.cpp
     tests/test_parsing.cpp
     tests/test_tr101290.cpp
