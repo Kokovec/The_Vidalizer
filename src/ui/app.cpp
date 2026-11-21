@@ -209,14 +209,7 @@ bool App::openUrl(const std::string& url)
             uiLog()->error("{}", inputError_);
             return false;
         }
-        srtMode_ = static_cast<int>(ep->mode);
-        std::snprintf(srtHost_, sizeof(srtHost_), "%s", ep->host.c_str());
-        srtPort_ = ep->port;
-        std::snprintf(srtStreamId_, sizeof(srtStreamId_), "%s", ep->streamId.c_str());
-        std::snprintf(srtPassphrase_, sizeof(srtPassphrase_), "%s", ep->passphrase.c_str());
-        srtKeyLength_ = ep->keyLength == 16 ? 1 : ep->keyLength == 24 ? 2 : ep->keyLength == 32 ? 3 : 0;
-        srtLatency_ = ep->latencyMs;
-        srtAdapter_ = interfaceIndex(ep->adapter);
+        setSrtFields(*ep);
         startAnalysis();
         return true;
     }
@@ -228,13 +221,60 @@ bool App::openUrl(const std::string& url)
         uiLog()->error("{}", inputError_);
         return false;
     }
-    std::snprintf(udpAddress_, sizeof(udpAddress_), "%s", ep->address.c_str());
-    std::snprintf(udpSource_, sizeof(udpSource_), "%s", ep->source.c_str());
-    udpPort_ = ep->port;
-    udpEncap_ = static_cast<int>(ep->encapsulation);
-    udpInterface_ = interfaceIndex(ep->interfaceAddress);
+    setUdpFields(*ep);
     startAnalysis();
     return true;
+}
+
+void App::setSrtFields(const core::SrtEndpoint& ep)
+{
+    srtMode_ = static_cast<int>(ep.mode);
+    std::snprintf(srtHost_, sizeof(srtHost_), "%s", ep.host.c_str());
+    srtPort_ = ep.port;
+    std::snprintf(srtStreamId_, sizeof(srtStreamId_), "%s", ep.streamId.c_str());
+    std::snprintf(srtPassphrase_, sizeof(srtPassphrase_), "%s", ep.passphrase.c_str());
+    srtKeyLength_ = ep.keyLength == 16 ? 1 : ep.keyLength == 24 ? 2 : ep.keyLength == 32 ? 3 : 0;
+    srtLatency_ = ep.latencyMs;
+    srtAdapter_ = interfaceIndex(ep.adapter);
+}
+
+void App::setUdpFields(const core::UdpEndpoint& ep)
+{
+    std::snprintf(udpAddress_, sizeof(udpAddress_), "%s", ep.address.c_str());
+    std::snprintf(udpSource_, sizeof(udpSource_), "%s", ep.source.c_str());
+    udpPort_ = ep.port;
+    udpEncap_ = static_cast<int>(ep.encapsulation);
+    udpInterface_ = interfaceIndex(ep.interfaceAddress);
+}
+
+// Starts the last analysis again, exactly as it was (even if the fields changed).
+void App::runAgain()
+{
+    if (!lastRun_) return;
+    const LastRun run = *lastRun_;
+    sourceType_ = run.type;
+    switch (run.type) {
+    case SourceType::File:
+        std::snprintf(pathBuf_, sizeof(pathBuf_), "%s", run.path.c_str());
+        realtime_ = run.realtime;
+        break;
+    case SourceType::Udp: setUdpFields(run.udp); break;
+    case SourceType::Srt: setSrtFields(run.srt); break;
+    }
+    suppressCaptureOnce_ = !run.capture; // a clip being played stays uncaptured
+    uiLog()->info("Running the last analysis again");
+    startAnalysis();
+}
+
+bool App::fieldsMatchLastRun() const
+{
+    if (!lastRun_ || lastRun_->type != sourceType_) return false;
+    switch (sourceType_) {
+    case SourceType::File: return lastRun_->path == pathBuf_ && lastRun_->realtime == realtime_;
+    case SourceType::Udp: return core::toUrl(lastRun_->udp) == core::toUrl(udpEndpointFromFields());
+    case SourceType::Srt: return core::toUrl(lastRun_->srt, true) == core::toUrl(srtEndpointFromFields(), true);
+    }
+    return false;
 }
 
 void App::openSource(const std::string& source)
@@ -309,7 +349,8 @@ void App::startAnalysis()
 {
     std::string error;
     // Error capture applies to the analysis about to start.
-    if (captureEnabled_ && !suppressCaptureOnce_) {
+    const bool capture = !suppressCaptureOnce_;
+    if (captureEnabled_ && capture) {
         core::CaptureOptions options;
         options.directory = pathFromUtf8(captureDir_);
         session_.setCapture(options);
@@ -339,7 +380,16 @@ void App::startAnalysis()
         resetHistories();
         core::FileRunOptions options;
         options.realtime = realtime_;
-        if (!session_.startFile(pathFromUtf8(path), options, {}, &error)) inputError_ = error;
+        if (!session_.startFile(pathFromUtf8(path), options, {}, &error))
+            inputError_ = error;
+        else
+        {
+            lastRun_.emplace();
+            lastRun_->type = SourceType::File;
+            lastRun_->path = path;
+            lastRun_->realtime = realtime_;
+            lastRun_->capture = capture;
+        }
     } else if (sourceType_ == SourceType::Srt) {
         const core::SrtEndpoint fields = srtEndpointFromFields();
         const auto ep = core::parseSrtUrl(core::toUrl(fields, true), &error);
@@ -348,7 +398,15 @@ void App::startAnalysis()
             return;
         }
         resetHistories();
-        if (!session_.startSrt(*ep, {}, &error)) inputError_ = error;
+        if (!session_.startSrt(*ep, {}, &error))
+            inputError_ = error;
+        else
+        {
+            lastRun_.emplace();
+            lastRun_->type = SourceType::Srt;
+            lastRun_->srt = *ep;
+            lastRun_->capture = capture;
+        }
     } else {
         // Validate the fields by round-tripping through the URL parser.
         const core::UdpEndpoint fields = udpEndpointFromFields();
@@ -358,7 +416,15 @@ void App::startAnalysis()
             return;
         }
         resetHistories();
-        if (!session_.startUdp(*ep, {}, &error)) inputError_ = error;
+        if (!session_.startUdp(*ep, {}, &error))
+            inputError_ = error;
+        else
+        {
+            lastRun_.emplace();
+            lastRun_->type = SourceType::Udp;
+            lastRun_->udp = *ep;
+            lastRun_->capture = capture;
+        }
     }
     snap_ = session_.snapshot();
     lastSnapshot_ = std::chrono::steady_clock::now();
@@ -598,6 +664,9 @@ void App::drawMenuBar()
         }
         if (ImGui::MenuItem("Stop analysis", nullptr, false, snap_.state == app::SessionState::Running))
             session_.stop();
+        if (ImGui::MenuItem(snap_.state == app::SessionState::Running ? "Restart analysis" : "Run again", "F5", false,
+                            lastRun_.has_value()))
+            runAgain();
         ImGui::Separator();
         if (ImGui::MenuItem("Open log folder")) openLogFolder();
         if (ImGui::MenuItem("Open captures folder")) openFolder(pathFromUtf8(captureDir_));
@@ -617,6 +686,7 @@ void App::drawMenuBar()
     ImGui::EndMainMenuBar();
 
     if (ImGui::IsKeyChordPressed(ImGuiMod_Ctrl | ImGuiKey_O)) showOpenDialog();
+    if (ImGui::IsKeyPressed(ImGuiKey_F5, false) && lastRun_) runAgain();
 }
 
 } // namespace vid::ui

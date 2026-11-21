@@ -44,6 +44,10 @@ private:
     void showOpenDialog();
     void pollSession();
     void startAnalysis();
+    void runAgain(); // the last successful start, as it was (F5)
+    bool fieldsMatchLastRun() const;
+    void setUdpFields(const core::UdpEndpoint& ep);
+    void setSrtFields(const core::SrtEndpoint& ep);
     void resetHistories();
     core::UdpEndpoint udpEndpointFromFields() const;
     core::SrtEndpoint srtEndpointFromFields() const;
@@ -112,6 +116,15 @@ private:
     enum class SourceType { File, Udp, Srt };
     SourceType sourceType_ = SourceType::File;
     std::string inputError_;
+    struct LastRun {
+        SourceType type = SourceType::File;
+        std::string path; // file (UTF-8)
+        bool realtime = false;
+        core::UdpEndpoint udp;
+        core::SrtEndpoint srt;
+        bool capture = true; // false for a clip being played
+    };
+    std::optional<LastRun> lastRun_;
 
     // File source
     char pathBuf_[1024] = {};

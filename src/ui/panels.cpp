@@ -86,9 +86,17 @@ void App::drawInputPanel()
         drawSrtInput(running);
 
     if (running) {
-        if (ImGui::Button("Stop", ImVec2(-1, 0))) session_.stop();
-    } else if (ImGui::Button(sourceType_ == SourceType::File ? "Analyze" : "Start receiving", ImVec2(-1, 0))) {
-        startAnalysis();
+        const float half = (ImGui::GetContentRegionAvail().x - ImGui::GetStyle().ItemSpacing.x) / 2;
+        if (ImGui::Button("Stop", ImVec2(half, 0))) session_.stop();
+        ImGui::SameLine();
+        if (ImGui::Button("Restart", ImVec2(-1, 0))) runAgain();
+        ImGui::SetItemTooltip("Start this analysis over, with all counters, alarms and graphs cleared (F5).");
+    } else {
+        const bool again = fieldsMatchLastRun();
+        const char* label = sourceType_ == SourceType::File ? (again ? "Analyze again" : "Analyze")
+                                                            : (again ? "Receive again" : "Start receiving");
+        if (ImGui::Button(label, ImVec2(-1, 0))) startAnalysis();
+        if (lastRun_) ImGui::SetItemTooltip("F5 runs the last analysis again, even after editing these fields.");
     }
     if (!inputError_.empty()) {
         ImGui::PushTextWrapPos(0.0f);
