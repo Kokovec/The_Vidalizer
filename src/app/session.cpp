@@ -41,28 +41,55 @@ bool Session::startFile(const std::filesystem::path& path, const core::FileRunOp
         state_ = SessionState::Failed;
         return false;
     }
-
-    {
-        std::lock_guard lock(mutex_);
-        analyzer_ = std::make_unique<core::Analyzer>(analyzerOptions);
-        analyzer_->setAlarmCallback([this](const core::AlarmEvent& e) {
-            // Runs inside feed(), so mutex_ is already held by the worker.
-            pendingAlarms_.push_back(e);
-            if (pendingAlarms_.size() > kMaxPending) pendingAlarms_.pop_front();
-        });
-        source_ = utf8(path);
-        sourceSize_ = input->size();
-        bytesRead_ = 0;
-        pendingAlarms_.clear();
-        pendingSamples_.clear();
-        nextSample_ = kSampleInterval;
-    }
+    prepare(utf8(path), input->size(), analyzerOptions);
 
     stop_ = false;
     state_ = SessionState::Running;
     spdlog::info("Analysis started: {}{}", source_, options.realtime ? " (real time)" : "");
-    worker_ = std::thread(&Session::run, this, std::move(input), options);
+    worker_ = std::thread(&Session::runFile, this, std::move(input), options);
     return true;
+}
+
+bool Session::startUdp(const core::UdpEndpoint& endpoint, core::AnalyzerOptions analyzerOptions, std::string* error)
+{
+    stop();
+
+    auto input = std::make_unique<core::UdpInput>();
+    if (!input->open(endpoint, error)) {
+        state_ = SessionState::Failed;
+        return false;
+    }
+    analyzerOptions.clock = core::ClockSource::Arrival; // live input: time is when packets arrive
+    prepare(core::toUrl(endpoint), 0, analyzerOptions);
+    {
+        std::lock_guard lock(mutex_);
+        network_ = core::UdpStats{};
+        network_->localPort = input->boundPort();
+    }
+
+    stop_ = false;
+    state_ = SessionState::Running;
+    spdlog::info("Analysis started: {}", source_);
+    worker_ = std::thread(&Session::runUdp, this, std::move(input));
+    return true;
+}
+
+void Session::prepare(std::string source, std::uint64_t sourceSize, const core::AnalyzerOptions& analyzerOptions)
+{
+    std::lock_guard lock(mutex_);
+    analyzer_ = std::make_unique<core::Analyzer>(analyzerOptions);
+    analyzer_->setAlarmCallback([this](const core::AlarmEvent& e) {
+        // Runs inside feed()/advance(), so mutex_ is already held by the worker.
+        pendingAlarms_.push_back(e);
+        if (pendingAlarms_.size() > kMaxPending) pendingAlarms_.pop_front();
+    });
+    source_ = std::move(source);
+    sourceSize_ = sourceSize;
+    bytesRead_ = 0;
+    network_.reset();
+    pendingAlarms_.clear();
+    pendingSamples_.clear();
+    nextSample_ = kSampleInterval;
 }
 
 void Session::stop()
@@ -72,7 +99,7 @@ void Session::stop()
     worker_.join();
 }
 
-void Session::run(std::unique_ptr<core::FileInput> input, core::FileRunOptions options)
+void Session::runFile(std::unique_ptr<core::FileInput> input, core::FileRunOptions options)
 {
     core::runFile(
         *input,
@@ -88,6 +115,31 @@ void Session::run(std::unique_ptr<core::FileInput> input, core::FileRunOptions o
     const bool stopped = stop_.load();
     state_ = stopped ? SessionState::Stopped : SessionState::Finished;
     spdlog::info("Analysis {}: {}", stopped ? "stopped" : "finished", source_);
+}
+
+void Session::runUdp(std::unique_ptr<core::UdpInput> input)
+{
+    input->run(
+        [this](std::span<const std::uint8_t> ts, core::Time arrival, const core::UdpStats& stats) {
+            std::lock_guard lock(mutex_);
+            analyzer_->feed(ts, arrival);
+            bytesRead_ += ts.size();
+            network_ = stats;
+            sampleBitrates();
+        },
+        [this](core::Time now, const core::UdpStats& stats) {
+            std::lock_guard lock(mutex_);
+            analyzer_->advance(now); // timeouts and bitrates keep running while the input is quiet
+            network_ = stats;
+            sampleBitrates();
+        },
+        stop_);
+    input->close();
+
+    // A live input only ends on request; anything else is a socket error (already logged).
+    const bool stopped = stop_.load();
+    state_ = stopped ? SessionState::Stopped : SessionState::Failed;
+    spdlog::info("Analysis {}: {}", stopped ? "stopped" : "ended with an error", source_);
 }
 
 void Session::sampleBitrates()
@@ -113,6 +165,7 @@ Snapshot Session::snapshot() const
     s.source = source_;
     s.bytesRead = bytesRead_;
     s.sourceSize = sourceSize_;
+    s.network = network_;
     if (!analyzer_) return s;
 
     const core::Analyzer& a = *analyzer_;

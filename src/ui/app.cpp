@@ -97,6 +97,8 @@ bool App::init()
     ImGui_ImplSDL3_InitForSDLRenderer(window_, renderer_);
     ImGui_ImplSDLRenderer3_Init(renderer_);
     imguiReady_ = true;
+
+    refreshInterfaces();
     return true;
 }
 
@@ -111,6 +113,7 @@ int App::run()
                 event.window.windowID == SDL_GetWindowID(window_))
                 running_ = false;
             if (event.type == SDL_EVENT_DROP_FILE && event.drop.data) openFile(event.drop.data);
+            if (event.type == SDL_EVENT_DROP_TEXT && event.drop.data) openSource(event.drop.data); // e.g. a dragged URL
         }
 
         // Don't spin while minimized.
@@ -152,32 +155,98 @@ int App::run()
 
 void App::openFile(const std::string& path)
 {
+    sourceType_ = SourceType::File;
     std::snprintf(pathBuf_, sizeof(pathBuf_), "%s", path.c_str());
     startAnalysis();
 }
 
-void App::startAnalysis()
+bool App::openUrl(const std::string& url)
 {
-    std::string path = pathBuf_;
-    // Tolerate a pasted path in quotes and surrounding whitespace.
-    auto isJunk = [](char c) { return c == '"' || c == ' ' || c == '\t'; };
-    while (!path.empty() && isJunk(path.front())) path.erase(path.begin());
-    while (!path.empty() && isJunk(path.back())) path.pop_back();
-    if (path.empty()) {
-        inputError_ = "Enter a file path, click Browse..., or drop a file on the window.";
-        return;
+    sourceType_ = SourceType::Udp;
+    std::string error;
+    const auto ep = core::parseUdpUrl(url, &error);
+    if (!ep) {
+        inputError_ = url + ": " + error;
+        uiLog()->error("{}", inputError_);
+        return false;
     }
+    std::snprintf(udpAddress_, sizeof(udpAddress_), "%s", ep->address.c_str());
+    std::snprintf(udpSource_, sizeof(udpSource_), "%s", ep->source.c_str());
+    udpPort_ = ep->port;
+    udpEncap_ = static_cast<int>(ep->encapsulation);
+    udpInterface_ = 0;
+    if (!ep->interfaceAddress.empty()) {
+        refreshInterfaces();
+        for (std::size_t i = 0; i < interfaces_.size(); ++i)
+            if (interfaces_[i].address == ep->interfaceAddress) udpInterface_ = static_cast<int>(i) + 1;
+        if (udpInterface_ == 0) { // not a current local address; keep it anyway so the error is visible
+            interfaces_.push_back({"(not found)", ep->interfaceAddress});
+            udpInterface_ = static_cast<int>(interfaces_.size());
+        }
+    }
+    startAnalysis();
+    return true;
+}
 
+void App::openSource(const std::string& source)
+{
+    if (core::looksLikeUdpUrl(source))
+        openUrl(source);
+    else
+        openFile(source);
+}
+
+void App::refreshInterfaces() { interfaces_ = core::listIpv4Interfaces(); }
+
+core::UdpEndpoint App::udpEndpointFromFields() const
+{
+    core::UdpEndpoint ep;
+    ep.address = udpAddress_;
+    ep.port = static_cast<std::uint16_t>(std::clamp(udpPort_, 0, 65535));
+    ep.source = udpSource_;
+    if (udpInterface_ > 0 && static_cast<std::size_t>(udpInterface_) <= interfaces_.size())
+        ep.interfaceAddress = interfaces_[static_cast<std::size_t>(udpInterface_) - 1].address;
+    ep.encapsulation = static_cast<core::Encapsulation>(udpEncap_);
+    return ep;
+}
+
+void App::resetHistories()
+{
     alarmHistory_.clear();
     sampleTimes_.clear();
     sampleTotal_.clear();
     samplePids_.clear();
     inputError_.clear();
+}
 
-    core::FileRunOptions options;
-    options.realtime = realtime_;
+void App::startAnalysis()
+{
     std::string error;
-    if (!session_.startFile(pathFromUtf8(path), options, {}, &error)) inputError_ = error;
+    if (sourceType_ == SourceType::File) {
+        std::string path = pathBuf_;
+        // Tolerate a pasted path in quotes and surrounding whitespace.
+        auto isJunk = [](char c) { return c == '"' || c == ' ' || c == '\t'; };
+        while (!path.empty() && isJunk(path.front())) path.erase(path.begin());
+        while (!path.empty() && isJunk(path.back())) path.pop_back();
+        if (path.empty()) {
+            inputError_ = "Enter a file path, click Browse..., or drop a file on the window.";
+            return;
+        }
+        resetHistories();
+        core::FileRunOptions options;
+        options.realtime = realtime_;
+        if (!session_.startFile(pathFromUtf8(path), options, {}, &error)) inputError_ = error;
+    } else {
+        // Validate the fields by round-tripping through the URL parser.
+        const core::UdpEndpoint fields = udpEndpointFromFields();
+        const auto ep = core::parseUdpUrl(core::toUrl(fields), &error);
+        if (!ep || fields.port == 0) {
+            inputError_ = ep ? "Enter a port (1-65535)." : error;
+            return;
+        }
+        resetHistories();
+        if (!session_.startUdp(*ep, {}, &error)) inputError_ = error;
+    }
     snap_ = session_.snapshot();
     lastSnapshot_ = std::chrono::steady_clock::now();
 }
@@ -296,6 +365,10 @@ void App::drawMenuBar()
     if (!ImGui::BeginMainMenuBar()) return;
     if (ImGui::BeginMenu("File")) {
         if (ImGui::MenuItem("Open TS file...", "Ctrl+O")) showOpenDialog();
+        if (ImGui::MenuItem("Receive UDP/RTP stream...")) {
+            sourceType_ = SourceType::Udp;
+            ImGui::SetWindowFocus("Input");
+        }
         if (ImGui::MenuItem("Stop analysis", nullptr, false, snap_.state == app::SessionState::Running))
             session_.stop();
         ImGui::Separator();

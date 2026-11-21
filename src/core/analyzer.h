@@ -64,6 +64,11 @@ public:
     // Raw bytes from any input. `arrival` is used only with ClockSource::Arrival.
     void feed(std::span<const std::uint8_t> bytes, Time arrival = Time{0});
 
+    // ClockSource::Arrival only: let time pass without data, so timeouts (PAT, PMT,
+    // PID) and bitrates still update when a live input goes quiet. No-op otherwise
+    // or before the first packet.
+    void advance(Time arrival);
+
     // Called synchronously from feed(), on the feeding thread.
     void setErrorCallback(ErrorCallback cb) { onError_ = std::move(cb); }
     void setAlarmCallback(AlarmCallback cb) { onAlarm_ = std::move(cb); }

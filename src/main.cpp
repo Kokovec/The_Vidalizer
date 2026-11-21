@@ -22,7 +22,7 @@ int main(int argc, char** argv)
     {
         vid::ui::App app;
         if (app.init()) {
-            if (argc > 1) app.openFile(argv[1]); // vidalizer.exe capture.ts
+            if (argc > 1) app.openSource(argv[1]); // vidalizer.exe capture.ts | udp://239.1.1.1:1234
             rc = app.run();
         }
     }

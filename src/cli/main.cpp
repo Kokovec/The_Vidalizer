@@ -1,13 +1,17 @@
-// vidalizer-cli: analyze a TS file and print a text report.
+// vidalizer-cli: analyze a TS file or a UDP/RTP stream and print a text report.
 #include "app/logging.h"
 #include "core/alarm_log.h"
 #include "core/analyzer.h"
 #include "core/describe.h"
 #include "core/file_input.h"
+#include "core/udp_input.h"
 
 #include <algorithm>
+#include <atomic>
+#include <csignal>
 #include <cstdio>
 #include <cstdlib>
+#include <optional>
 #include <string>
 #include <string_view>
 
@@ -15,18 +19,51 @@ using namespace vid::core;
 
 namespace {
 
+std::atomic<bool> g_stop{false};
+extern "C" void onSignal(int) { g_stop = true; }
+
 void usage()
 {
-    std::puts("usage: vidalizer-cli [options] <file.ts>\n"
-              "  --realtime        pace reading at the stream's PCR rate\n"
-              "  --log FILE        append alarm raise/clear events to FILE as JSON lines\n"
-              "  --quiet           don't print alarms live while analyzing\n"
-              "  --events N        after the report, list the first N individual errors (default 0)\n"
-              "  -v, -vv           diagnostic messages on stderr: info, or debug (default: warnings)\n"
-              "  --diag-log FILE   also write diagnostic messages (debug level) to FILE");
+    std::puts("usage: vidalizer-cli [options] <file.ts | udp://... | rtp://...>\n"
+              "  Input\n"
+              "    file.ts                          a TS file (188- or 204-byte packets)\n"
+              "    udp://[source@]address:port      UDP, plain or RTP (auto-detected)\n"
+              "    rtp://[source@]address:port      RTP\n"
+              "      options: ?iface=LOCAL_IP  &encap=auto|udp|rtp  &buffer=BYTES\n"
+              "      e.g. udp://239.1.1.1:1234?iface=192.168.1.10   rtp://10.0.0.5@232.1.1.1:5004\n"
+              "           udp://:1234 (unicast, any local address)\n"
+              "  Options\n"
+              "    --realtime        files: pace reading at the stream's PCR rate\n"
+              "    --duration S      stop after S seconds (network inputs run until Ctrl+C otherwise)\n"
+              "    --log FILE        append alarm raise/clear events to FILE as JSON lines\n"
+              "    --quiet           don't print alarms live while analyzing\n"
+              "    --events N        after the report, list the first N individual errors (default 0)\n"
+              "    --interfaces      list network interfaces and exit\n"
+              "    -v, -vv           diagnostic messages on stderr: info, or debug (default: warnings)\n"
+              "    --diag-log FILE   also write diagnostic messages (debug level) to FILE");
 }
 
 double seconds(Time t) { return std::chrono::duration<double>(t).count(); }
+
+void printNetwork(const UdpStats& n)
+{
+    std::printf("Local port    : %u\n", n.localPort);
+    std::printf("Sender        : %s\n", n.sender.empty() ? "(nothing received)" : n.sender.c_str());
+    std::printf("Encapsulation : %s\n", encapsulationName(n.detected));
+    std::printf("Datagrams     : %llu (%zu TS packets in the last)\n", static_cast<unsigned long long>(n.datagrams),
+                n.tsPacketsPerDatagram);
+    if (n.nonTsDatagrams) std::printf("Non-TS        : %llu datagrams\n", static_cast<unsigned long long>(n.nonTsDatagrams));
+    std::printf("Max gap       : %.1f ms\n", seconds(n.maxGap) * 1000);
+    if (n.detected == Encapsulation::Rtp) {
+        std::printf("RTP           : PT %u, SSRC 0x%08X, %llu packets\n", n.rtpPayloadType.value_or(0),
+                    n.rtpSsrc.value_or(0), static_cast<unsigned long long>(n.rtpPackets));
+        std::printf("RTP errors    : %llu lost, %llu out of order, %llu duplicates, %llu restarts, %llu invalid\n",
+                    static_cast<unsigned long long>(n.rtpLost), static_cast<unsigned long long>(n.rtpOutOfOrder),
+                    static_cast<unsigned long long>(n.rtpDuplicates), static_cast<unsigned long long>(n.rtpResets),
+                    static_cast<unsigned long long>(n.rtpInvalid));
+    }
+    std::puts("");
+}
 
 void printAlarm(const AlarmEvent& e)
 {
@@ -115,6 +152,7 @@ int main(int argc, char** argv)
 {
     FileRunOptions runOptions;
     std::size_t maxEvents = 0;
+    std::optional<double> duration;
     bool quiet = false;
     const char* logPath = nullptr;
     const char* path = nullptr;
@@ -137,6 +175,11 @@ int main(int argc, char** argv)
             logPath = argv[++i];
         } else if (arg == "--events" && i + 1 < argc) {
             maxEvents = std::strtoul(argv[++i], nullptr, 10);
+        } else if (arg == "--duration" && i + 1 < argc) {
+            duration = std::strtod(argv[++i], nullptr);
+        } else if (arg == "--interfaces") {
+            for (const auto& nic : listIpv4Interfaces()) std::printf("%-16s %s\n", nic.address.c_str(), nic.name.c_str());
+            return 0;
         } else if (arg == "-h" || arg == "--help") {
             usage();
             return 0;
@@ -154,25 +197,64 @@ int main(int argc, char** argv)
 
     vid::logging::init(logOptions);
     spdlog::debug("vidalizer-cli {} ({} build)", VIDALIZER_VERSION, VIDALIZER_BUILD_TYPE);
+    std::signal(SIGINT, onSignal); // Ctrl+C stops the analysis and still prints the report
 
-    FileInput input;
     std::string error;
-    if (!input.open(path, &error)) return 1; // already logged as an error
-
     AlarmLogWriter log;
     if (logPath && !log.open(logPath, &error)) {
         std::fprintf(stderr, "%s\n", error.c_str());
         return 1;
     }
 
-    Analyzer analyzer;
+    const bool network = looksLikeUdpUrl(path);
+    std::optional<UdpEndpoint> endpoint;
+    if (network) {
+        endpoint = parseUdpUrl(path, &error);
+        if (!endpoint) {
+            std::fprintf(stderr, "%s: %s\n", path, error.c_str());
+            return 2;
+        }
+    }
+
+    AnalyzerOptions analyzerOptions;
+    if (network) analyzerOptions.clock = ClockSource::Arrival;
+    Analyzer analyzer(analyzerOptions);
     analyzer.setAlarmCallback([&](const AlarmEvent& e) {
         if (!quiet) printAlarm(e);
         if (log.isOpen()) log.write(e);
     });
-    if (!quiet) std::puts("Alarms:");
-    runFile(input, analyzer, runOptions);
+
+    std::optional<UdpStats> netStats;
+    if (network) {
+        UdpInput input;
+        if (!input.open(*endpoint, &error)) return 1; // already logged as an error
+        if (!quiet)
+            std::printf("Listening on %s (local port %u)%s. Alarms:\n", toUrl(*endpoint).c_str(), input.boundPort(),
+                        duration ? "" : " - press Ctrl+C to stop");
+        auto checkDuration = [&](Time now) {
+            if (duration && seconds(now) >= *duration) g_stop = true;
+        };
+        input.run(
+            [&](std::span<const std::uint8_t> ts, Time arrival, const UdpStats& stats) {
+                analyzer.feed(ts, arrival);
+                netStats = stats;
+                checkDuration(arrival);
+            },
+            [&](Time now, const UdpStats& stats) {
+                analyzer.advance(now);
+                netStats = stats;
+                checkDuration(now);
+            },
+            g_stop);
+    } else {
+        FileInput input;
+        if (!input.open(path, &error)) return 1; // already logged as an error
+        if (!quiet) std::puts("Alarms:");
+        runFile(input, analyzer, runOptions, &g_stop);
+    }
+
     if (!quiet) std::puts("");
+    if (netStats) printNetwork(*netStats);
     printReport(analyzer, maxEvents);
     vid::logging::shutdown();
     return 0;

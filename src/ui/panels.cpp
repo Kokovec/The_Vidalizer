@@ -67,24 +67,30 @@ void App::drawInputPanel()
     ImGui::Begin("Input");
     const bool running = snap_.state == app::SessionState::Running;
 
-    ImGui::TextDisabled("TS file");
-    ImGui::SetNextItemWidth(-ImGui::CalcTextSize("Browse...").x - ImGui::GetStyle().ItemSpacing.x * 2 -
-                            ImGui::GetStyle().FramePadding.x * 2);
     ImGui::BeginDisabled(running);
-    const bool enter = ImGui::InputTextWithHint("##path", "path to a .ts file", pathBuf_, sizeof(pathBuf_),
-                                                ImGuiInputTextFlags_EnterReturnsTrue);
+    int type = static_cast<int>(sourceType_);
+    ImGui::RadioButton("File", &type, static_cast<int>(SourceType::File));
     ImGui::SameLine();
-    if (ImGui::Button("Browse...")) showOpenDialog();
-    ImGui::Checkbox("Real-time pacing", &realtime_);
-    ImGui::SetItemTooltip("Read at the stream's own rate (from its PCR) instead of as fast as possible.");
+    ImGui::RadioButton("UDP / RTP", &type, static_cast<int>(SourceType::Udp));
+    sourceType_ = static_cast<SourceType>(type);
     ImGui::EndDisabled();
+    ImGui::Spacing();
+
+    if (sourceType_ == SourceType::File)
+        drawFileInput(running);
+    else
+        drawUdpInput(running);
 
     if (running) {
         if (ImGui::Button("Stop", ImVec2(-1, 0))) session_.stop();
-    } else if (ImGui::Button("Analyze", ImVec2(-1, 0)) || enter) {
+    } else if (ImGui::Button(sourceType_ == SourceType::File ? "Analyze" : "Start receiving", ImVec2(-1, 0))) {
         startAnalysis();
     }
-    if (!inputError_.empty()) ImGui::TextColored(kRed, "%s", inputError_.c_str());
+    if (!inputError_.empty()) {
+        ImGui::PushTextWrapPos(0.0f);
+        ImGui::TextColored(kRed, "%s", inputError_.c_str());
+        ImGui::PopTextWrapPos();
+    }
 
     ImGui::Separator();
     const ImVec4 stateColor = snap_.state == app::SessionState::Running    ? kGreen
@@ -102,11 +108,125 @@ void App::drawInputPanel()
             ImGui::TextColored(kGreen, "In sync, %zu-byte packets", snap_.packetSize);
         else
             ImGui::TextColored(kRed, "No sync");
-        ImGui::Text("Stream time  %s", formatTime(snap_.now).c_str());
+        ImGui::Text("%s  %s", snap_.network ? "Elapsed    " : "Stream time", formatTime(snap_.now).c_str());
     }
+    if (snap_.network) drawNetworkStats();
     ImGui::Spacing();
-    ImGui::TextDisabled("Tip: drop a file on the window to analyze it.");
+    ImGui::TextDisabled("Tip: drop a file (or a udp:// URL) on the window.");
     ImGui::End();
+}
+
+void App::drawFileInput(bool running)
+{
+    ImGui::BeginDisabled(running);
+    ImGui::SetNextItemWidth(-ImGui::CalcTextSize("Browse...").x - ImGui::GetStyle().ItemSpacing.x * 2 -
+                            ImGui::GetStyle().FramePadding.x * 2);
+    const bool enter = ImGui::InputTextWithHint("##path", "path to a .ts file", pathBuf_, sizeof(pathBuf_),
+                                                ImGuiInputTextFlags_EnterReturnsTrue);
+    ImGui::SameLine();
+    if (ImGui::Button("Browse...")) showOpenDialog();
+    ImGui::Checkbox("Real-time pacing", &realtime_);
+    ImGui::SetItemTooltip("Read at the stream's own rate (from its PCR) instead of as fast as possible.");
+    ImGui::EndDisabled();
+    if (enter && !running) startAnalysis();
+}
+
+void App::drawUdpInput(bool running)
+{
+    ImGui::BeginDisabled(running);
+    const float labelWidth = ImGui::CalcTextSize("Encapsulation ").x;
+    auto label = [&](const char* text) {
+        ImGui::AlignTextToFramePadding();
+        ImGui::TextUnformatted(text);
+        ImGui::SameLine(labelWidth);
+        ImGui::SetNextItemWidth(-1);
+    };
+
+    label("Address");
+    bool enter = ImGui::InputTextWithHint("##addr", "multicast group, or blank for any", udpAddress_, sizeof(udpAddress_),
+                                          ImGuiInputTextFlags_EnterReturnsTrue | ImGuiInputTextFlags_CharsNoBlank);
+    ImGui::SetItemTooltip("A multicast group (224.0.0.0-239.255.255.255) to join,\n"
+                          "or a local address for unicast. Leave blank to receive unicast on any address.");
+    label("Port");
+    enter |= ImGui::InputInt("##port", &udpPort_, 0, 0, ImGuiInputTextFlags_EnterReturnsTrue);
+    udpPort_ = std::clamp(udpPort_, 0, 65535);
+    label("Source");
+    enter |= ImGui::InputTextWithHint("##src", "optional: SSM sender address", udpSource_, sizeof(udpSource_),
+                                      ImGuiInputTextFlags_EnterReturnsTrue | ImGuiInputTextFlags_CharsNoBlank);
+    ImGui::SetItemTooltip("Source-specific multicast (IGMPv3): only accept the group from this sender.");
+
+    label("Interface");
+    const auto ifaceLabel = [&](int i) {
+        if (i == 0 || static_cast<std::size_t>(i) > interfaces_.size()) return std::string("System default");
+        const auto& nic = interfaces_[static_cast<std::size_t>(i) - 1];
+        return nic.address + "  " + nic.name;
+    };
+    if (ImGui::BeginCombo("##iface", ifaceLabel(udpInterface_).c_str())) {
+        refreshInterfaces(); // pick up adapters that came up since the last look
+        for (int i = 0; i <= static_cast<int>(interfaces_.size()); ++i)
+            if (ImGui::Selectable(ifaceLabel(i).c_str(), i == udpInterface_)) udpInterface_ = i;
+        ImGui::EndCombo();
+    }
+    ImGui::SetItemTooltip("The network card to join the multicast group on (or bind unicast to).");
+
+    label("Encapsulation");
+    static const char* kEncaps[] = {"Auto-detect", "UDP (TS in UDP)", "RTP"};
+    ImGui::Combo("##encap", &udpEncap_, kEncaps, IM_ARRAYSIZE(kEncaps));
+    ImGui::EndDisabled();
+
+    ImGui::TextDisabled("%s", core::toUrl(udpEndpointFromFields()).c_str());
+    if (enter && !running) startAnalysis();
+}
+
+void App::drawNetworkStats()
+{
+    const core::UdpStats& n = *snap_.network;
+    ImGui::SeparatorText("Network");
+    if (n.datagrams == 0) {
+        ImGui::TextColored(kAmber, "Waiting for data on port %u...", n.localPort);
+        return;
+    }
+    if (!ImGui::BeginTable("net", 2, ImGuiTableFlags_SizingFixedFit)) return;
+
+    row("Sender", n.sender);
+    row("Encapsulation", core::encapsulationName(n.detected));
+    row("Datagrams", std::format("{}  ({} TS packets each)", n.datagrams, n.tsPacketsPerDatagram));
+    const double silence = seconds(snap_.now - n.lastArrival);
+    ImGui::TableNextRow();
+    ImGui::TableNextColumn();
+    ImGui::TextDisabled("Last data");
+    ImGui::TableNextColumn();
+    if (silence >= 1.0)
+        ImGui::TextColored(kRed, "%.1f s ago", silence);
+    else
+        ImGui::TextUnformatted("receiving");
+    ImGui::TableNextRow();
+    ImGui::TableNextColumn();
+    ImGui::TextDisabled("Max gap");
+    ImGui::TableNextColumn();
+    const double recentMs = seconds(n.maxGapRecent) * 1000;
+    ImGui::TextColored(recentMs > 100 ? kAmber : ImGui::GetStyleColorVec4(ImGuiCol_Text), "%.1f ms", recentMs);
+    ImGui::SameLine();
+    ImGui::TextDisabled("(last 1 s; %.1f ms overall)", seconds(n.maxGap) * 1000);
+    if (n.nonTsDatagrams) row("Non-TS datagrams", std::to_string(n.nonTsDatagrams));
+
+    if (n.detected == core::Encapsulation::Rtp) {
+        row("RTP", std::format("PT {}, SSRC 0x{:08X}", n.rtpPayloadType.value_or(0), n.rtpSsrc.value_or(0)));
+        ImGui::TableNextRow();
+        ImGui::TableNextColumn();
+        ImGui::TextDisabled("RTP lost");
+        ImGui::TableNextColumn();
+        if (n.rtpLost)
+            ImGui::TextColored(kRed, "%llu", static_cast<unsigned long long>(n.rtpLost));
+        else
+            ImGui::TextUnformatted("0");
+        row("Out of order", std::to_string(n.rtpOutOfOrder));
+        row("Duplicates", std::to_string(n.rtpDuplicates));
+        if (n.rtpResets || n.rtpSsrcChanges)
+            row("Restarts", std::format("{} sequence jumps, {} SSRC changes", n.rtpResets, n.rtpSsrcChanges));
+        if (n.rtpInvalid) row("Invalid RTP", std::to_string(n.rtpInvalid));
+    }
+    ImGui::EndTable();
 }
 
 // ---------------------------------------------------------------------------

@@ -21,6 +21,15 @@ void Analyzer::feed(std::span<const std::uint8_t> bytes, Time arrival)
     framer_.push(bytes);
 }
 
+void Analyzer::advance(Time arrival)
+{
+    if (options_.clock != ClockSource::Arrival || !started_ || arrival <= now_) return;
+    now_ = arrival;
+    if (now_ - windowStart_ >= options_.bitrateWindow) updateBitrates();
+    checkTimers();
+    nextTimerCheck_ = now_ + kTimerResolution;
+}
+
 // ---------------------------------------------------------------------------
 // Framing / sync (1.1, 1.2)
 // ---------------------------------------------------------------------------

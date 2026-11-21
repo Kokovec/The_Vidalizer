@@ -7,8 +7,9 @@ C++20 project, built with CMake + MSYS2 MinGW-w64 (g++ 14.2, `C:\msys64\mingw64\
 cmake --preset mingw-debug
 cmake --build --preset mingw-debug
 ctest --preset mingw-debug                      # unit tests
-build\debug\vidalizer.exe                       # GUI
-build\debug\vidalizer-cli.exe [--realtime] [--log alarms.jsonl] [--quiet] [--events N] [-v|-vv] [--diag-log FILE] file.ts
+build\debug\vidalizer.exe [file.ts | udp://...]  # GUI
+build\debug\vidalizer-cli.exe [options] file.ts | udp://[src@]addr:port[?iface=IP&encap=auto|udp|rtp] | rtp://...
+#   options: --realtime --duration S --log alarms.jsonl --quiet --events N --interfaces -v|-vv --diag-log FILE
 ```
 Release: use the `mingw-release` preset (output in `build\release`).
 
@@ -20,12 +21,20 @@ Release: use the `mingw-release` preset (output in `build\release`).
   - `pcr_clock`: stream time from the first PCR PID, extrapolated between PCRs. Used to time files read faster than real time.
   - `analyzer`: per-PID counters, bitrates, PSI state, TR 101 290 Priority 1 checks (1.1–1.6) and an event log. Single-threaded.
   - `file_input`: file reading, with optional pacing at the PCR rate.
+  - `udp_input`: UDP/RTP input (IPv4) using Winsock, with POSIX branches kept. It provides:
+    - URL parsing
+    - unicast, multicast and SSM (IP_ADD_SOURCE_MEMBERSHIP) joins on a chosen interface
+    - auto-detection of UDP versus RTP
+    - RTP header parsing and sequence tracking (lost, out of order, duplicates, restarts)
+    - `UdpStats` (sender, datagrams, gaps between datagrams)
+    - `listIpv4Interfaces()`
+    - `run()` calls back per datagram, and on idle every 100 ms.
   - `alarm_log`: writes alarm transitions to a JSON-lines file, one object per line, flushed after each line.
   - `log.h`: `coreLog()` returns the spdlog "core" logger. Log notable events only, never per packet.
   - `describe`: `describePid()`, a short label for a PID ("PMT 1", "H.264/AVC (prog 1)").
 - `src/app/` (`vidalizer_app` lib, no UI code):
   - `logging`: spdlog setup shared by the GUI and the CLI. It creates the `app` (default), `ui` and `core` loggers sharing these sinks: colored stderr, a rotating file (5 MB × 3) and an in-memory ring buffer for the GUI Log panel.
-  - `session`: runs the file input and analyzer on a worker thread. A mutex guards the analyzer: the worker holds it per chunk; the UI takes a `Snapshot` copy and drains the queued alarm events and per-second `BitrateSample`s.
+  - `session`: runs the input (`startFile`, `startUdp`) and analyzer on a worker thread. `Snapshot::network` holds the `UdpStats` for network inputs. A mutex guards the analyzer: the worker holds it per chunk; the UI takes a `Snapshot` copy and drains the queued alarm events and per-second `BitrateSample`s.
 - `src/ui/` (GUI):
   - `app.cpp`: window, main loop, default dock layout (DockBuilder), menus, file dialog and drag-and-drop.
   - `panels.cpp`: the Input, Overview, TR 101 290, PIDs, Alarms, Bitrate and Log panels.
@@ -58,6 +67,13 @@ Streaming video analyzer with a GUI:
   - The initial window size is limited to 90% of the usable display area.
   - Paths from SDL and ImGui are UTF-8, so convert them with `pathFromUtf8`; never pass them to `std::filesystem::path(std::string)`.
 
+- Network inputs:
+  - They use `ClockSource::Arrival`, measured from when receiving started. On idle, `Analyzer::advance()` keeps the timeouts and bitrates running, so a stream that stops raises PAT/PMT/PID alarms.
+  - A `udp://` URL auto-detects the encapsulation; `rtp://` forces RTP. A leading `@` with no source (VLC style) is accepted.
+  - On Windows, a multicast socket binds to the interface address (or any), then joins; it can't bind to the group address. Multicast sockets use SO_REUSEADDR so other receivers can share the group. The receive buffer is 8 MB.
+  - Only IPv4 for now.
+  - Windows Firewall will prompt the first time the app receives on a real (non-loopback) interface.
+  - Test without a network: send to 127.0.0.1, or to a multicast group with `localaddr=127.0.0.1` (ffmpeg) and receive with `?iface=127.0.0.1`. ffmpeg: `-re -i f.ts -c copy -f mpegts "udp://...?pkt_size=1316"` or `-f rtp_mpegts "rtp://..."`.
 - TR 101 290 interpretation:
   - CC: one duplicate packet is allowed; packets without payload, PID 0x1FFF, and packets with the discontinuity_indicator set are exempt. CC state resets after a sync loss.
   - 1.3 and 1.5 use the PAT_error_2 and PMT_error_2 rules: a 0.5 s limit, wrong table_id on PID 0, and scrambling.
@@ -75,6 +91,6 @@ Streaming video analyzer with a GUI:
 - Tests: synthetic streams for unit tests. For checks on real captures, generate files with ffmpeg (`C:\ffmpeg\bin`), using `-f mpegts -muxrate`, with `-program` for MPTS.
 
 ## Status
-2026-11-20:
-- Done: the core engine, file input, CLI, raise/clear alarms, spdlog diagnostics, and the GUI connected to the engine through `Session` with live panels.
-- Next: network inputs (UDP/RTP first), the Priority 2 and 3 checks, and an alarm JSON log option in the GUI.
+2026-11-21:
+- Done: the core engine, file input, CLI, raise/clear alarms, spdlog diagnostics, the GUI connected to the engine through `Session` with live panels, and UDP/RTP input (unicast, multicast, SSM) in the core, CLI and GUI.
+- Next: SRT, HTTP/HLS, the Priority 2 and 3 checks, and an alarm JSON log option in the GUI.

@@ -89,9 +89,13 @@ add_library(vidalizer_core STATIC
   src/core/section.cpp
   src/core/ts_framer.cpp
   src/core/ts_packet.cpp
+  src/core/udp_input.cpp
 )
 target_include_directories(vidalizer_core PUBLIC src)
 target_link_libraries(vidalizer_core PUBLIC spdlog::spdlog)
+if(WIN32)
+  target_link_libraries(vidalizer_core PUBLIC ws2_32 iphlpapi) # Winsock, adapter list
+endif()
 vid_warnings(vidalizer_core)
 
 # ---------------------------------------------------------------------------
@@ -155,6 +159,7 @@ if(VIDALIZER_BUILD_TESTS)
     tests/test_parsing.cpp
     tests/test_session.cpp
     tests/test_tr101290.cpp
+    tests/test_udp.cpp
   )
   vid_warnings(vidalizer_tests)
   # Tests use designated initializers that intentionally omit fields.

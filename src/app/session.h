@@ -4,6 +4,7 @@
 
 #include "core/analyzer.h"
 #include "core/file_input.h"
+#include "core/udp_input.h"
 
 #include <atomic>
 #include <deque>
@@ -41,6 +42,8 @@ struct Snapshot {
     std::vector<core::ActiveAlarm> activeAlarms;
     std::map<core::Pid, core::PidStats> pids;
     std::map<std::uint16_t, core::ProgramInfo> programs;
+
+    std::optional<core::UdpStats> network; // set for UDP/RTP inputs
 };
 
 // One bitrate sample, taken once per second of stream time.
@@ -60,6 +63,11 @@ public:
     // Stops any running analysis, then analyzes `path` on a worker thread.
     bool startFile(const std::filesystem::path& path, const core::FileRunOptions& options,
                    const core::AnalyzerOptions& analyzerOptions = {}, std::string* error = nullptr);
+    // Stops any running analysis, then receives from `endpoint` until stopped. The
+    // socket is opened here, so bind/join errors are reported immediately. Uses the
+    // arrival-time clock.
+    bool startUdp(const core::UdpEndpoint& endpoint, core::AnalyzerOptions analyzerOptions = {},
+                  std::string* error = nullptr);
     void stop(); // requests a stop and waits for the worker
 
     SessionState state() const { return state_.load(); }
@@ -70,7 +78,9 @@ public:
     void drainBitrateSamples(std::vector<BitrateSample>& out);
 
 private:
-    void run(std::unique_ptr<core::FileInput> input, core::FileRunOptions options);
+    void prepare(std::string source, std::uint64_t sourceSize, const core::AnalyzerOptions& analyzerOptions);
+    void runFile(std::unique_ptr<core::FileInput> input, core::FileRunOptions options);
+    void runUdp(std::unique_ptr<core::UdpInput> input);
     void sampleBitrates(); // caller holds mutex_
 
     mutable std::mutex mutex_; // guards everything below except state_/stop_
@@ -78,6 +88,7 @@ private:
     std::string source_;
     std::uint64_t sourceSize_ = 0;
     std::uint64_t bytesRead_ = 0;
+    std::optional<core::UdpStats> network_;
     std::deque<core::AlarmEvent> pendingAlarms_;
     std::deque<BitrateSample> pendingSamples_;
     core::Time nextSample_{0};

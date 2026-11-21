@@ -28,6 +28,10 @@ public:
 
     // Fills the path field and starts analyzing (UTF-8 path).
     void openFile(const std::string& path);
+    // Fills the network fields from a udp:// or rtp:// URL and starts receiving.
+    bool openUrl(const std::string& url);
+    // A file path or a udp:// / rtp:// URL (command line, drag and drop).
+    void openSource(const std::string& source);
 
 private:
     // app.cpp
@@ -37,9 +41,15 @@ private:
     void showOpenDialog();
     void pollSession();
     void startAnalysis();
+    void resetHistories();
+    core::UdpEndpoint udpEndpointFromFields() const;
+    void refreshInterfaces();
 
     // panels.cpp
     void drawInputPanel();
+    void drawFileInput(bool running);
+    void drawUdpInput(bool running);
+    void drawNetworkStats();
     void drawOverviewPanel();
     void drawTr101290Panel();
     void drawPidPanel();
@@ -60,9 +70,21 @@ private:
     app::Session session_;
     app::Snapshot snap_;
     std::chrono::steady_clock::time_point lastSnapshot_{};
+    enum class SourceType { File, Udp };
+    SourceType sourceType_ = SourceType::File;
+    std::string inputError_;
+
+    // File source
     char pathBuf_[1024] = {};
     bool realtime_ = false;
-    std::string inputError_;
+
+    // UDP/RTP source
+    char udpAddress_[64] = "239.1.1.1"; // group, or local unicast address; empty = any
+    int udpPort_ = 1234;
+    char udpSource_[64] = {};           // SSM sender; empty = any source
+    int udpInterface_ = 0;              // 0 = system default, else interfaces_[i - 1]
+    int udpEncap_ = 0;                  // core::Encapsulation
+    std::vector<core::NetworkInterface> interfaces_;
 
     // File dialog result (the SDL callback may run on another thread)
     std::mutex dialogMutex_;
