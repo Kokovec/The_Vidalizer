@@ -162,8 +162,28 @@ void App::openFile(const std::string& path)
 
 bool App::openUrl(const std::string& url)
 {
-    sourceType_ = SourceType::Udp;
     std::string error;
+    if (core::looksLikeSrtUrl(url)) {
+        sourceType_ = SourceType::Srt;
+        const auto ep = core::parseSrtUrl(url, &error);
+        if (!ep) {
+            inputError_ = "srt:// URL: " + error; // not the URL itself: it may hold a passphrase
+            uiLog()->error("{}", inputError_);
+            return false;
+        }
+        srtMode_ = static_cast<int>(ep->mode);
+        std::snprintf(srtHost_, sizeof(srtHost_), "%s", ep->host.c_str());
+        srtPort_ = ep->port;
+        std::snprintf(srtStreamId_, sizeof(srtStreamId_), "%s", ep->streamId.c_str());
+        std::snprintf(srtPassphrase_, sizeof(srtPassphrase_), "%s", ep->passphrase.c_str());
+        srtKeyLength_ = ep->keyLength == 16 ? 1 : ep->keyLength == 24 ? 2 : ep->keyLength == 32 ? 3 : 0;
+        srtLatency_ = ep->latencyMs;
+        srtAdapter_ = interfaceIndex(ep->adapter);
+        startAnalysis();
+        return true;
+    }
+
+    sourceType_ = SourceType::Udp;
     const auto ep = core::parseUdpUrl(url, &error);
     if (!ep) {
         inputError_ = url + ": " + error;
@@ -174,29 +194,47 @@ bool App::openUrl(const std::string& url)
     std::snprintf(udpSource_, sizeof(udpSource_), "%s", ep->source.c_str());
     udpPort_ = ep->port;
     udpEncap_ = static_cast<int>(ep->encapsulation);
-    udpInterface_ = 0;
-    if (!ep->interfaceAddress.empty()) {
-        refreshInterfaces();
-        for (std::size_t i = 0; i < interfaces_.size(); ++i)
-            if (interfaces_[i].address == ep->interfaceAddress) udpInterface_ = static_cast<int>(i) + 1;
-        if (udpInterface_ == 0) { // not a current local address; keep it anyway so the error is visible
-            interfaces_.push_back({"(not found)", ep->interfaceAddress});
-            udpInterface_ = static_cast<int>(interfaces_.size());
-        }
-    }
+    udpInterface_ = interfaceIndex(ep->interfaceAddress);
     startAnalysis();
     return true;
 }
 
 void App::openSource(const std::string& source)
 {
-    if (core::looksLikeUdpUrl(source))
+    if (core::looksLikeUdpUrl(source) || core::looksLikeSrtUrl(source))
         openUrl(source);
     else
         openFile(source);
 }
 
 void App::refreshInterfaces() { interfaces_ = core::listIpv4Interfaces(); }
+
+int App::interfaceIndex(const std::string& address)
+{
+    if (address.empty()) return 0;
+    refreshInterfaces();
+    for (std::size_t i = 0; i < interfaces_.size(); ++i)
+        if (interfaces_[i].address == address) return static_cast<int>(i) + 1;
+    // Not a current local address; keep it anyway so the error is visible.
+    interfaces_.push_back({"(not found)", address});
+    return static_cast<int>(interfaces_.size());
+}
+
+core::SrtEndpoint App::srtEndpointFromFields() const
+{
+    core::SrtEndpoint ep;
+    ep.mode = static_cast<core::SrtMode>(srtMode_);
+    ep.host = srtHost_;
+    ep.port = static_cast<std::uint16_t>(std::clamp(srtPort_, 0, 65535));
+    if (srtAdapter_ > 0 && static_cast<std::size_t>(srtAdapter_) <= interfaces_.size())
+        ep.adapter = interfaces_[static_cast<std::size_t>(srtAdapter_) - 1].address;
+    ep.streamId = srtStreamId_;
+    ep.passphrase = srtPassphrase_;
+    static constexpr int kKeyLengths[] = {0, 16, 24, 32};
+    ep.keyLength = kKeyLengths[std::clamp(srtKeyLength_, 0, 3)];
+    ep.latencyMs = std::max(srtLatency_, 0);
+    return ep;
+}
 
 core::UdpEndpoint App::udpEndpointFromFields() const
 {
@@ -236,6 +274,15 @@ void App::startAnalysis()
         core::FileRunOptions options;
         options.realtime = realtime_;
         if (!session_.startFile(pathFromUtf8(path), options, {}, &error)) inputError_ = error;
+    } else if (sourceType_ == SourceType::Srt) {
+        const core::SrtEndpoint fields = srtEndpointFromFields();
+        const auto ep = core::parseSrtUrl(core::toUrl(fields, true), &error);
+        if (!ep || fields.port == 0) {
+            inputError_ = ep ? "Enter a port (1-65535)." : error;
+            return;
+        }
+        resetHistories();
+        if (!session_.startSrt(*ep, {}, &error)) inputError_ = error;
     } else {
         // Validate the fields by round-tripping through the URL parser.
         const core::UdpEndpoint fields = udpEndpointFromFields();
@@ -367,6 +414,10 @@ void App::drawMenuBar()
         if (ImGui::MenuItem("Open TS file...", "Ctrl+O")) showOpenDialog();
         if (ImGui::MenuItem("Receive UDP/RTP stream...")) {
             sourceType_ = SourceType::Udp;
+            ImGui::SetWindowFocus("Input");
+        }
+        if (ImGui::MenuItem("Receive SRT stream...")) {
+            sourceType_ = SourceType::Srt;
             ImGui::SetWindowFocus("Input");
         }
         if (ImGui::MenuItem("Stop analysis", nullptr, false, snap_.state == app::SessionState::Running))

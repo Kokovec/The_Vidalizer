@@ -1,9 +1,10 @@
-// vidalizer-cli: analyze a TS file or a UDP/RTP stream and print a text report.
+// vidalizer-cli: analyze a TS file or a UDP/RTP/SRT stream and print a text report.
 #include "app/logging.h"
 #include "core/alarm_log.h"
 #include "core/analyzer.h"
 #include "core/describe.h"
 #include "core/file_input.h"
+#include "core/srt_input.h"
 #include "core/udp_input.h"
 
 #include <algorithm>
@@ -11,6 +12,7 @@
 #include <csignal>
 #include <cstdio>
 #include <cstdlib>
+#include <format>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -24,7 +26,7 @@ extern "C" void onSignal(int) { g_stop = true; }
 
 void usage()
 {
-    std::puts("usage: vidalizer-cli [options] <file.ts | udp://... | rtp://...>\n"
+    std::puts("usage: vidalizer-cli [options] <file.ts | udp://... | rtp://... | srt://...>\n"
               "  Input\n"
               "    file.ts                          a TS file (188- or 204-byte packets)\n"
               "    udp://[source@]address:port      UDP, plain or RTP (auto-detected)\n"
@@ -32,6 +34,11 @@ void usage()
               "      options: ?iface=LOCAL_IP  &encap=auto|udp|rtp  &buffer=BYTES\n"
               "      e.g. udp://239.1.1.1:1234?iface=192.168.1.10   rtp://10.0.0.5@232.1.1.1:5004\n"
               "           udp://:1234 (unicast, any local address)\n"
+              "    srt://host:port                  SRT caller (connects to a listener)\n"
+              "    srt://[bind_ip]:port             SRT listener (waits for a caller)\n"
+              "      options: ?mode=caller|listener  &streamid=ID  &passphrase=SECRET  &pbkeylen=16|24|32\n"
+              "               &latency=MS  &adapter=LOCAL_IP  &timeout=MS (connect timeout)\n"
+              "      e.g. srt://10.0.0.5:9000?streamid=live/feed1   srt://:9000?passphrase=0123456789\n"
               "  Options\n"
               "    --realtime        files: pace reading at the stream's PCR rate\n"
               "    --duration S      stop after S seconds (network inputs run until Ctrl+C otherwise)\n"
@@ -62,6 +69,34 @@ void printNetwork(const UdpStats& n)
                     static_cast<unsigned long long>(n.rtpDuplicates), static_cast<unsigned long long>(n.rtpResets),
                     static_cast<unsigned long long>(n.rtpInvalid));
     }
+    std::puts("");
+}
+
+void printSrt(const SrtStats& s)
+{
+    std::printf("SRT mode      : %s%s\n", srtModeName(s.mode),
+                s.mode == SrtMode::Listener ? std::format(" (local port {})", s.localPort).c_str() : "");
+    std::printf("State         : %s\n", srtStateName(s.state));
+    std::printf("Peer          : %s\n", s.peer.empty() ? "(never connected)" : s.peer.c_str());
+    if (!s.streamId.empty()) std::printf("Stream ID     : %s\n", s.streamId.c_str());
+    std::printf("Connections   : %llu (%llu disconnects, %llu failed attempts)\n",
+                static_cast<unsigned long long>(s.connections), static_cast<unsigned long long>(s.disconnects),
+                static_cast<unsigned long long>(s.failedAttempts));
+    if (!s.lastError.empty()) std::printf("Last error    : %s\n", s.lastError.c_str());
+    if (!s.keyState.empty())
+        std::printf("Encryption    : %s%s\n", s.keyState.c_str(),
+                    s.encrypted ? std::format(", AES-{}", s.keyLength * 8).c_str() : "");
+    std::printf("Messages      : %llu (%zu TS packets in the last)\n", static_cast<unsigned long long>(s.messages),
+                s.tsPacketsPerMessage);
+    if (s.nonTsMessages) std::printf("Non-TS        : %llu messages\n", static_cast<unsigned long long>(s.nonTsMessages));
+    std::printf("SRT packets   : %llu received, %llu lost, %llu retransmitted, %llu dropped (too late), %llu undecrypted\n",
+                static_cast<unsigned long long>(s.packetsReceived), static_cast<unsigned long long>(s.packetsLost),
+                static_cast<unsigned long long>(s.packetsRetransmitted), static_cast<unsigned long long>(s.packetsDropped),
+                static_cast<unsigned long long>(s.packetsUndecrypted));
+    if (s.state == SrtConnectionState::Connected)
+        std::printf("Link          : RTT %.1f ms, latency %d ms, buffer %d ms, bandwidth %.1f Mbit/s\n", s.rttMs,
+                    s.latencyMs, s.receiveBufferMs, s.bandwidthMbps);
+    std::printf("Max gap       : %.1f ms\n", seconds(s.maxGap) * 1000);
     std::puts("");
 }
 
@@ -206,11 +241,20 @@ int main(int argc, char** argv)
         return 1;
     }
 
-    const bool network = looksLikeUdpUrl(path);
+    const bool srt = looksLikeSrtUrl(path);
+    const bool udp = looksLikeUdpUrl(path);
+    const bool network = udp || srt;
     std::optional<UdpEndpoint> endpoint;
-    if (network) {
+    std::optional<SrtEndpoint> srtEndpoint;
+    if (udp) {
         endpoint = parseUdpUrl(path, &error);
         if (!endpoint) {
+            std::fprintf(stderr, "%s: %s\n", path, error.c_str());
+            return 2;
+        }
+    } else if (srt) {
+        srtEndpoint = parseSrtUrl(path, &error);
+        if (!srtEndpoint) {
             std::fprintf(stderr, "%s: %s\n", path, error.c_str());
             return 2;
         }
@@ -224,16 +268,39 @@ int main(int argc, char** argv)
         if (log.isOpen()) log.write(e);
     });
 
+    auto checkDuration = [&](Time now) {
+        if (duration && seconds(now) >= *duration) g_stop = true;
+    };
     std::optional<UdpStats> netStats;
-    if (network) {
+    std::optional<SrtStats> srtStats;
+    if (srt) {
+        SrtInput input;
+        if (!input.open(*srtEndpoint, &error)) return 1; // already logged as an error
+        if (!quiet) {
+            if (srtEndpoint->mode == SrtMode::Listener)
+                std::printf("SRT listener on port %u (%s)", input.boundPort(), toUrl(*srtEndpoint).c_str());
+            else
+                std::printf("SRT caller: %s", toUrl(*srtEndpoint).c_str());
+            std::printf("%s. Alarms:\n", duration ? "" : " - press Ctrl+C to stop");
+        }
+        input.run(
+            [&](std::span<const std::uint8_t> ts, Time arrival, const SrtStats& stats) {
+                analyzer.feed(ts, arrival);
+                srtStats = stats;
+                checkDuration(arrival);
+            },
+            [&](Time now, const SrtStats& stats) {
+                analyzer.advance(now);
+                srtStats = stats;
+                checkDuration(now);
+            },
+            g_stop);
+    } else if (udp) {
         UdpInput input;
         if (!input.open(*endpoint, &error)) return 1; // already logged as an error
         if (!quiet)
             std::printf("Listening on %s (local port %u)%s. Alarms:\n", toUrl(*endpoint).c_str(), input.boundPort(),
                         duration ? "" : " - press Ctrl+C to stop");
-        auto checkDuration = [&](Time now) {
-            if (duration && seconds(now) >= *duration) g_stop = true;
-        };
         input.run(
             [&](std::span<const std::uint8_t> ts, Time arrival, const UdpStats& stats) {
                 analyzer.feed(ts, arrival);
@@ -255,6 +322,7 @@ int main(int argc, char** argv)
 
     if (!quiet) std::puts("");
     if (netStats) printNetwork(*netStats);
+    if (srtStats) printSrt(*srtStats);
     printReport(analyzer, maxEvents);
     vid::logging::shutdown();
     return 0;

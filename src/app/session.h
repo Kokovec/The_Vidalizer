@@ -4,6 +4,7 @@
 
 #include "core/analyzer.h"
 #include "core/file_input.h"
+#include "core/srt_input.h"
 #include "core/udp_input.h"
 
 #include <atomic>
@@ -24,7 +25,7 @@ const char* stateName(SessionState s);
 // Everything the panels show, copied out under the session lock.
 struct Snapshot {
     SessionState state = SessionState::Idle;
-    std::string source; // file path (UTF-8)
+    std::string source; // file path (UTF-8) or URL (SRT passphrase masked)
     std::uint64_t bytesRead = 0;
     std::uint64_t sourceSize = 0;
 
@@ -44,6 +45,7 @@ struct Snapshot {
     std::map<std::uint16_t, core::ProgramInfo> programs;
 
     std::optional<core::UdpStats> network; // set for UDP/RTP inputs
+    std::optional<core::SrtStats> srt;     // set for SRT inputs
 };
 
 // One bitrate sample, taken once per second of stream time.
@@ -68,6 +70,10 @@ public:
     // arrival-time clock.
     bool startUdp(const core::UdpEndpoint& endpoint, core::AnalyzerOptions analyzerOptions = {},
                   std::string* error = nullptr);
+    // Same for SRT. A listener binds here; a caller connects (and reconnects) on the
+    // worker, so an unreachable peer is a state shown in the stats, not an error.
+    bool startSrt(const core::SrtEndpoint& endpoint, core::AnalyzerOptions analyzerOptions = {},
+                  std::string* error = nullptr);
     void stop(); // requests a stop and waits for the worker
 
     SessionState state() const { return state_.load(); }
@@ -81,6 +87,7 @@ private:
     void prepare(std::string source, std::uint64_t sourceSize, const core::AnalyzerOptions& analyzerOptions);
     void runFile(std::unique_ptr<core::FileInput> input, core::FileRunOptions options);
     void runUdp(std::unique_ptr<core::UdpInput> input);
+    void runSrt(std::unique_ptr<core::SrtInput> input);
     void sampleBitrates(); // caller holds mutex_
 
     mutable std::mutex mutex_; // guards everything below except state_/stop_
@@ -89,6 +96,7 @@ private:
     std::uint64_t sourceSize_ = 0;
     std::uint64_t bytesRead_ = 0;
     std::optional<core::UdpStats> network_;
+    std::optional<core::SrtStats> srt_;
     std::deque<core::AlarmEvent> pendingAlarms_;
     std::deque<BitrateSample> pendingSamples_;
     core::Time nextSample_{0};

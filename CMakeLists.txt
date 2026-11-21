@@ -44,7 +44,30 @@ FetchContent_Declare(spdlog
   GIT_TAG        v1.15.3
   GIT_SHALLOW    TRUE
 )
-FetchContent_MakeAvailable(SDL3 imgui implot spdlog)
+# libsrt, built static. Encryption (passphrase) uses MSYS2's OpenSSL, linked
+# statically so there's no DLL to ship.
+set(ENABLE_APPS OFF CACHE BOOL "" FORCE)
+set(ENABLE_SHARED OFF CACHE BOOL "" FORCE)
+set(ENABLE_STATIC ON CACHE BOOL "" FORCE)
+set(ENABLE_ENCRYPTION ON CACHE BOOL "" FORCE)
+set(USE_ENCLIB openssl-evp CACHE STRING "" FORCE)
+set(OPENSSL_USE_STATIC_LIBS ON CACHE BOOL "" FORCE)
+if(NOT OPENSSL_ROOT_DIR) # the toolchain prefix, e.g. C:/msys64/mingw64
+  get_filename_component(_toolchain_bin "${CMAKE_CXX_COMPILER}" DIRECTORY)
+  get_filename_component(OPENSSL_ROOT_DIR "${_toolchain_bin}/.." ABSOLUTE)
+endif()
+set(ENABLE_STDCXX_SYNC ON CACHE BOOL "" FORCE)
+set(ENABLE_UNITTESTS OFF CACHE BOOL "" FORCE)
+set(ENABLE_BONDING OFF CACHE BOOL "" FORCE)
+set(ENABLE_CXX_DEPS OFF CACHE BOOL "" FORCE)
+# srt's cmake_minimum_required predates what CMake 4 still accepts.
+set(CMAKE_POLICY_VERSION_MINIMUM 3.5)
+FetchContent_Declare(srt
+  GIT_REPOSITORY https://github.com/Haivision/srt.git
+  GIT_TAG        v1.5.4
+  GIT_SHALLOW    TRUE
+)
+FetchContent_MakeAvailable(SDL3 imgui implot spdlog srt)
 
 # Dear ImGui + SDL3 backends + ImPlot, built as one static library.
 add_library(imgui STATIC
@@ -65,6 +88,19 @@ target_include_directories(imgui SYSTEM PUBLIC
   ${implot_SOURCE_DIR}
 )
 target_link_libraries(imgui PUBLIC SDL3::SDL3-static)
+
+# libsrt with its headers (srt doesn't export include directories) and the
+# system libraries static OpenSSL needs.
+add_library(vid_srt INTERFACE)
+target_include_directories(vid_srt SYSTEM INTERFACE
+  ${srt_SOURCE_DIR}/srtcore
+  ${srt_SOURCE_DIR}/common
+  ${srt_BINARY_DIR}
+)
+target_link_libraries(vid_srt INTERFACE srt_static)
+if(WIN32)
+  target_link_libraries(vid_srt INTERFACE crypt32 ws2_32 user32 advapi32)
+endif()
 
 function(vid_warnings target)
   target_compile_options(${target} PRIVATE -Wall -Wextra -Wpedantic)
@@ -88,11 +124,12 @@ add_library(vidalizer_core STATIC
   src/core/psi.cpp
   src/core/section.cpp
   src/core/ts_framer.cpp
+  src/core/srt_input.cpp
   src/core/ts_packet.cpp
   src/core/udp_input.cpp
 )
 target_include_directories(vidalizer_core PUBLIC src)
-target_link_libraries(vidalizer_core PUBLIC spdlog::spdlog)
+target_link_libraries(vidalizer_core PUBLIC spdlog::spdlog PRIVATE vid_srt)
 if(WIN32)
   target_link_libraries(vidalizer_core PUBLIC ws2_32 iphlpapi) # Winsock, adapter list
 endif()
@@ -158,6 +195,7 @@ if(VIDALIZER_BUILD_TESTS)
     tests/test_main.cpp
     tests/test_parsing.cpp
     tests/test_session.cpp
+    tests/test_srt.cpp
     tests/test_tr101290.cpp
     tests/test_udp.cpp
   )
@@ -165,6 +203,6 @@ if(VIDALIZER_BUILD_TESTS)
   # Tests use designated initializers that intentionally omit fields.
   target_compile_options(vidalizer_tests PRIVATE -Wno-missing-field-initializers)
   vid_static_runtime(vidalizer_tests)
-  target_link_libraries(vidalizer_tests PRIVATE vidalizer_core vidalizer_app doctest::doctest)
+  target_link_libraries(vidalizer_tests PRIVATE vidalizer_core vidalizer_app vid_srt doctest::doctest)
   add_test(NAME vidalizer_tests COMMAND vidalizer_tests)
 endif()

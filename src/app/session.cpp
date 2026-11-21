@@ -74,6 +74,33 @@ bool Session::startUdp(const core::UdpEndpoint& endpoint, core::AnalyzerOptions 
     return true;
 }
 
+bool Session::startSrt(const core::SrtEndpoint& endpoint, core::AnalyzerOptions analyzerOptions, std::string* error)
+{
+    stop();
+
+    auto input = std::make_unique<core::SrtInput>();
+    if (!input->open(endpoint, error)) {
+        state_ = SessionState::Failed;
+        return false;
+    }
+    analyzerOptions.clock = core::ClockSource::Arrival;
+    prepare(core::toUrl(endpoint), 0, analyzerOptions);
+    {
+        std::lock_guard lock(mutex_);
+        srt_ = core::SrtStats{};
+        srt_->mode = endpoint.mode;
+        srt_->localPort = input->boundPort();
+        srt_->state = endpoint.mode == core::SrtMode::Listener ? core::SrtConnectionState::Listening
+                                                               : core::SrtConnectionState::Connecting;
+    }
+
+    stop_ = false;
+    state_ = SessionState::Running;
+    spdlog::info("Analysis started: {}", source_);
+    worker_ = std::thread(&Session::runSrt, this, std::move(input));
+    return true;
+}
+
 void Session::prepare(std::string source, std::uint64_t sourceSize, const core::AnalyzerOptions& analyzerOptions)
 {
     std::lock_guard lock(mutex_);
@@ -87,6 +114,7 @@ void Session::prepare(std::string source, std::uint64_t sourceSize, const core::
     sourceSize_ = sourceSize;
     bytesRead_ = 0;
     network_.reset();
+    srt_.reset();
     pendingAlarms_.clear();
     pendingSamples_.clear();
     nextSample_ = kSampleInterval;
@@ -142,6 +170,30 @@ void Session::runUdp(std::unique_ptr<core::UdpInput> input)
     spdlog::info("Analysis {}: {}", stopped ? "stopped" : "ended with an error", source_);
 }
 
+void Session::runSrt(std::unique_ptr<core::SrtInput> input)
+{
+    input->run(
+        [this](std::span<const std::uint8_t> ts, core::Time arrival, const core::SrtStats& stats) {
+            std::lock_guard lock(mutex_);
+            analyzer_->feed(ts, arrival);
+            bytesRead_ += ts.size();
+            srt_ = stats;
+            sampleBitrates();
+        },
+        [this](core::Time now, const core::SrtStats& stats) {
+            std::lock_guard lock(mutex_);
+            analyzer_->advance(now); // a dropped connection raises the timeout alarms
+            srt_ = stats;
+            sampleBitrates();
+        },
+        stop_);
+    input->close();
+
+    const bool stopped = stop_.load();
+    state_ = stopped ? SessionState::Stopped : SessionState::Failed;
+    spdlog::info("Analysis {}: {}", stopped ? "stopped" : "ended with an error", source_);
+}
+
 void Session::sampleBitrates()
 {
     const core::Time now = analyzer_->now();
@@ -166,6 +218,7 @@ Snapshot Session::snapshot() const
     s.bytesRead = bytesRead_;
     s.sourceSize = sourceSize_;
     s.network = network_;
+    s.srt = srt_;
     if (!analyzer_) return s;
 
     const core::Analyzer& a = *analyzer_;

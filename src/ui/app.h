@@ -28,9 +28,9 @@ public:
 
     // Fills the path field and starts analyzing (UTF-8 path).
     void openFile(const std::string& path);
-    // Fills the network fields from a udp:// or rtp:// URL and starts receiving.
+    // Fills the network fields from a udp://, rtp:// or srt:// URL and starts receiving.
     bool openUrl(const std::string& url);
-    // A file path or a udp:// / rtp:// URL (command line, drag and drop).
+    // A file path or a udp:// / rtp:// / srt:// URL (command line, drag and drop).
     void openSource(const std::string& source);
 
 private:
@@ -43,13 +43,18 @@ private:
     void startAnalysis();
     void resetHistories();
     core::UdpEndpoint udpEndpointFromFields() const;
+    core::SrtEndpoint srtEndpointFromFields() const;
     void refreshInterfaces();
+    int interfaceIndex(const std::string& address); // 0 if empty; adds unknown addresses
 
     // panels.cpp
     void drawInputPanel();
     void drawFileInput(bool running);
     void drawUdpInput(bool running);
+    void drawSrtInput(bool running);
+    bool drawInterfaceCombo(const char* id, int& index, const char* defaultLabel);
     void drawNetworkStats();
+    void drawSrtStats();
     void drawOverviewPanel();
     void drawTr101290Panel();
     void drawPidPanel();
@@ -70,7 +75,7 @@ private:
     app::Session session_;
     app::Snapshot snap_;
     std::chrono::steady_clock::time_point lastSnapshot_{};
-    enum class SourceType { File, Udp };
+    enum class SourceType { File, Udp, Srt };
     SourceType sourceType_ = SourceType::File;
     std::string inputError_;
 
@@ -85,6 +90,17 @@ private:
     int udpInterface_ = 0;              // 0 = system default, else interfaces_[i - 1]
     int udpEncap_ = 0;                  // core::Encapsulation
     std::vector<core::NetworkInterface> interfaces_;
+
+    // SRT source
+    int srtMode_ = 0;                   // core::SrtMode
+    char srtHost_[256] = {};            // caller: remote host; listener: local IP, empty = any
+    int srtPort_ = 9000;
+    int srtAdapter_ = 0;                // 0 = default, else interfaces_[i - 1]
+    char srtStreamId_[513] = {};
+    char srtPassphrase_[80] = {};
+    bool srtShowPassphrase_ = false;
+    int srtKeyLength_ = 0;              // index into {default, 16, 24, 32}
+    int srtLatency_ = 120;              // ms
 
     // File dialog result (the SDL callback may run on another thread)
     std::mutex dialogMutex_;

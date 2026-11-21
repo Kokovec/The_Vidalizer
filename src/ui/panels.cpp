@@ -72,14 +72,18 @@ void App::drawInputPanel()
     ImGui::RadioButton("File", &type, static_cast<int>(SourceType::File));
     ImGui::SameLine();
     ImGui::RadioButton("UDP / RTP", &type, static_cast<int>(SourceType::Udp));
+    ImGui::SameLine();
+    ImGui::RadioButton("SRT", &type, static_cast<int>(SourceType::Srt));
     sourceType_ = static_cast<SourceType>(type);
     ImGui::EndDisabled();
     ImGui::Spacing();
 
     if (sourceType_ == SourceType::File)
         drawFileInput(running);
-    else
+    else if (sourceType_ == SourceType::Udp)
         drawUdpInput(running);
+    else
+        drawSrtInput(running);
 
     if (running) {
         if (ImGui::Button("Stop", ImVec2(-1, 0))) session_.stop();
@@ -108,11 +112,12 @@ void App::drawInputPanel()
             ImGui::TextColored(kGreen, "In sync, %zu-byte packets", snap_.packetSize);
         else
             ImGui::TextColored(kRed, "No sync");
-        ImGui::Text("%s  %s", snap_.network ? "Elapsed    " : "Stream time", formatTime(snap_.now).c_str());
+        ImGui::Text("%s  %s", snap_.network || snap_.srt ? "Elapsed    " : "Stream time", formatTime(snap_.now).c_str());
     }
     if (snap_.network) drawNetworkStats();
+    if (snap_.srt) drawSrtStats();
     ImGui::Spacing();
-    ImGui::TextDisabled("Tip: drop a file (or a udp:// URL) on the window.");
+    ImGui::TextDisabled("Tip: drop a file, or a udp:// or srt:// URL, on the window.");
     ImGui::End();
 }
 
@@ -156,17 +161,7 @@ void App::drawUdpInput(bool running)
     ImGui::SetItemTooltip("Source-specific multicast (IGMPv3): only accept the group from this sender.");
 
     label("Interface");
-    const auto ifaceLabel = [&](int i) {
-        if (i == 0 || static_cast<std::size_t>(i) > interfaces_.size()) return std::string("System default");
-        const auto& nic = interfaces_[static_cast<std::size_t>(i) - 1];
-        return nic.address + "  " + nic.name;
-    };
-    if (ImGui::BeginCombo("##iface", ifaceLabel(udpInterface_).c_str())) {
-        refreshInterfaces(); // pick up adapters that came up since the last look
-        for (int i = 0; i <= static_cast<int>(interfaces_.size()); ++i)
-            if (ImGui::Selectable(ifaceLabel(i).c_str(), i == udpInterface_)) udpInterface_ = i;
-        ImGui::EndCombo();
-    }
+    drawInterfaceCombo("##iface", udpInterface_, "System default");
     ImGui::SetItemTooltip("The network card to join the multicast group on (or bind unicast to).");
 
     label("Encapsulation");
@@ -175,6 +170,93 @@ void App::drawUdpInput(bool running)
     ImGui::EndDisabled();
 
     ImGui::TextDisabled("%s", core::toUrl(udpEndpointFromFields()).c_str());
+    if (enter && !running) startAnalysis();
+}
+
+bool App::drawInterfaceCombo(const char* id, int& index, const char* defaultLabel)
+{
+    const auto ifaceLabel = [&](int i) {
+        if (i == 0 || static_cast<std::size_t>(i) > interfaces_.size()) return std::string(defaultLabel);
+        const auto& nic = interfaces_[static_cast<std::size_t>(i) - 1];
+        return nic.address + "  " + nic.name;
+    };
+    bool changed = false;
+    if (ImGui::BeginCombo(id, ifaceLabel(index).c_str())) {
+        refreshInterfaces(); // pick up adapters that came up since the last look
+        for (int i = 0; i <= static_cast<int>(interfaces_.size()); ++i)
+            if (ImGui::Selectable(ifaceLabel(i).c_str(), i == index)) {
+                index = i;
+                changed = true;
+            }
+        ImGui::EndCombo();
+    }
+    return changed;
+}
+
+void App::drawSrtInput(bool running)
+{
+    ImGui::BeginDisabled(running);
+    const float labelWidth = ImGui::CalcTextSize("Passphrase ").x + ImGui::GetStyle().ItemSpacing.x;
+    auto label = [&](const char* text) {
+        ImGui::AlignTextToFramePadding();
+        ImGui::TextUnformatted(text);
+        ImGui::SameLine(labelWidth);
+        ImGui::SetNextItemWidth(-1);
+    };
+    const bool listener = srtMode_ == static_cast<int>(core::SrtMode::Listener);
+
+    label("Mode");
+    ImGui::RadioButton("Caller", &srtMode_, static_cast<int>(core::SrtMode::Caller));
+    ImGui::SetItemTooltip("Connect to a remote SRT listener (an encoder or gateway).");
+    ImGui::SameLine();
+    ImGui::RadioButton("Listener", &srtMode_, static_cast<int>(core::SrtMode::Listener));
+    ImGui::SetItemTooltip("Wait for a remote SRT caller to connect to this machine.");
+
+    label(listener ? "Bind" : "Host");
+    bool enter = ImGui::InputTextWithHint("##srthost", listener ? "local IP, or blank for any" : "host name or IPv4",
+                                          srtHost_, sizeof(srtHost_),
+                                          ImGuiInputTextFlags_EnterReturnsTrue | ImGuiInputTextFlags_CharsNoBlank);
+    label("Port");
+    enter |= ImGui::InputInt("##srtport", &srtPort_, 0, 0, ImGuiInputTextFlags_EnterReturnsTrue);
+    srtPort_ = std::clamp(srtPort_, 0, 65535);
+
+    if (!listener) {
+        label("Adapter");
+        drawInterfaceCombo("##srtadapter", srtAdapter_, "System default");
+        ImGui::SetItemTooltip("The local network card to connect from.");
+        label("Stream ID");
+        enter |= ImGui::InputTextWithHint("##srtsid", "optional, e.g. #!::r=live/feed1,m=request", srtStreamId_,
+                                          sizeof(srtStreamId_), ImGuiInputTextFlags_EnterReturnsTrue);
+        ImGui::SetItemTooltip("Sent to the listener, which may use it to pick the stream (SRTO_STREAMID).");
+    }
+
+    label("Passphrase");
+    const float showWidth = ImGui::CalcTextSize("Show").x + ImGui::GetFrameHeight() + ImGui::GetStyle().ItemSpacing.x * 2;
+    ImGui::SetNextItemWidth(-showWidth);
+    enter |= ImGui::InputTextWithHint("##srtpass", "blank = unencrypted, else 10-79 characters", srtPassphrase_,
+                                      sizeof(srtPassphrase_),
+                                      ImGuiInputTextFlags_EnterReturnsTrue |
+                                          (srtShowPassphrase_ ? 0 : ImGuiInputTextFlags_Password));
+    ImGui::SameLine();
+    ImGui::Checkbox("Show", &srtShowPassphrase_);
+    if (srtPassphrase_[0]) {
+        label("Key length");
+        static const char* kKeys[] = {"Default (AES-128, or the sender's)", "AES-128", "AES-192", "AES-256"};
+        ImGui::Combo("##srtkey", &srtKeyLength_, kKeys, IM_ARRAYSIZE(kKeys));
+    }
+
+    label("Latency");
+    ImGui::SetNextItemWidth(ImGui::CalcTextSize("00000").x + ImGui::GetStyle().FramePadding.x * 2);
+    enter |= ImGui::InputInt("##srtlat", &srtLatency_, 0, 0, ImGuiInputTextFlags_EnterReturnsTrue);
+    srtLatency_ = std::clamp(srtLatency_, 0, 60000);
+    ImGui::SameLine();
+    ImGui::TextDisabled("ms");
+    ImGui::SetItemTooltip("Receiver latency: time allowed for retransmission. The larger of both sides' values is used.");
+    ImGui::EndDisabled();
+
+    ImGui::PushTextWrapPos(0.0f);
+    ImGui::TextDisabled("%s", core::toUrl(srtEndpointFromFields()).c_str());
+    ImGui::PopTextWrapPos();
     if (enter && !running) startAnalysis();
 }
 
@@ -226,6 +308,57 @@ void App::drawNetworkStats()
             row("Restarts", std::format("{} sequence jumps, {} SSRC changes", n.rtpResets, n.rtpSsrcChanges));
         if (n.rtpInvalid) row("Invalid RTP", std::to_string(n.rtpInvalid));
     }
+    ImGui::EndTable();
+}
+
+void App::drawSrtStats()
+{
+    const core::SrtStats& s = *snap_.srt;
+    ImGui::SeparatorText("SRT");
+    if (!ImGui::BeginTable("srt", 2, ImGuiTableFlags_SizingFixedFit)) return;
+    auto colored = [](const char* label, const ImVec4& color, const std::string& value) {
+        ImGui::TableNextRow();
+        ImGui::TableNextColumn();
+        ImGui::TextDisabled("%s", label);
+        ImGui::TableNextColumn();
+        ImGui::TextColored(color, "%s", value.c_str());
+    };
+    const ImVec4 text = ImGui::GetStyleColorVec4(ImGuiCol_Text);
+    const bool connected = s.state == core::SrtConnectionState::Connected;
+
+    std::string state = core::srtStateName(s.state);
+    if (s.state == core::SrtConnectionState::Listening) state += std::format(" on port {}", s.localPort);
+    if (connected) state += " for " + formatTime(snap_.now - s.connectedAt);
+    colored("State", connected ? kGreen : kAmber, state);
+    if (!s.peer.empty()) row(connected ? "Peer" : "Last peer", s.peer);
+    if (!s.streamId.empty()) row("Stream ID", s.streamId);
+    if (!s.lastError.empty()) colored(connected ? "Last error" : "Error", kAmber, s.lastError);
+    row("Connections",
+        std::format("{} ({} lost, {} failed attempts)", s.connections, s.disconnects, s.failedAttempts));
+    if (connected) {
+        const bool badKey = s.keyState == "no secret" || s.keyState == "bad secret" || s.keyState == "bad crypto mode";
+        colored("Encryption", badKey ? kRed : text,
+                s.encrypted ? std::format("AES-{}", s.keyLength * 8) : (s.keyState.empty() ? "-" : s.keyState));
+        row("RTT", std::format("{:.1f} ms", s.rttMs));
+        row("Latency", std::format("{} ms  (buffered {} ms)", s.latencyMs, s.receiveBufferMs));
+        row("Link", std::format("{:.2f} Mbit/s received, {:.0f} Mbit/s estimated capacity", s.receiveRateMbps,
+                                s.bandwidthMbps));
+    }
+    row("Packets", std::to_string(s.packetsReceived));
+    colored("Lost", s.packetsLost ? kAmber : text,
+            std::format("{} detected, {} retransmitted", s.packetsLost, s.packetsRetransmitted));
+    colored("Dropped", s.packetsDropped ? kRed : text, std::format("{} (too late to recover)", s.packetsDropped));
+    if (s.packetsUndecrypted) colored("Undecrypted", kRed, std::to_string(s.packetsUndecrypted));
+    if (s.messages > 0) {
+        row("Messages", std::format("{}  ({} TS packets each)", s.messages, s.tsPacketsPerMessage));
+        const double silence = seconds(snap_.now - s.lastArrival);
+        colored("Last data", silence >= 1.0 ? kRed : text,
+                silence >= 1.0 ? std::format("{:.1f} s ago", silence) : std::string("receiving"));
+        const double recentMs = seconds(s.maxGapRecent) * 1000;
+        colored("Max gap", recentMs > 100 ? kAmber : text,
+                std::format("{:.1f} ms (last 1 s; {:.1f} ms overall)", recentMs, seconds(s.maxGap) * 1000));
+    }
+    if (s.nonTsMessages) row("Non-TS messages", std::to_string(s.nonTsMessages));
     ImGui::EndTable();
 }
 
