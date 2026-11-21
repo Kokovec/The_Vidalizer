@@ -180,7 +180,8 @@ TEST_CASE("PCR clock: a variable-bitrate stream doesn't run the clock ahead")
         last = t;
     });
     a.feed(flatten(vbrStream(counts, 50))); // 5 s
-    CHECK(alarms.empty());
+    // PCRs every 100 ms are a real 2.3a error; the clock is about Priority 1 timing.
+    CHECK(std::none_of(alarms.begin(), alarms.end(), [](const AlarmEvent& e) { return info(e.indicator).priority == 1; }));
     CHECK(a.indicator(Indicator::PatError).count == 0);
     CHECK(a.indicator(Indicator::PmtError).count == 0);
     CHECK(monotonic);

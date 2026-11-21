@@ -8,14 +8,21 @@
 
 namespace vid::core {
 
-// ETSI TR 101 290 indicators. Only Priority 1 is implemented so far.
+// ETSI TR 101 290 indicators: Priority 1 and 2 (Priority 3 to come).
 enum class Indicator : std::uint8_t {
-    TsSyncLoss,           // 1.1
-    SyncByteError,        // 1.2
-    PatError,             // 1.3 (PAT_error_2)
-    ContinuityCountError, // 1.4
-    PmtError,             // 1.5 (PMT_error_2)
-    PidError,             // 1.6
+    TsSyncLoss,            // 1.1
+    SyncByteError,         // 1.2
+    PatError,              // 1.3 (PAT_error_2)
+    ContinuityCountError,  // 1.4
+    PmtError,              // 1.5 (PMT_error_2)
+    PidError,              // 1.6
+    TransportError,        // 2.1
+    CrcError,              // 2.2
+    PcrRepetitionError,    // 2.3a
+    PcrDiscontinuityError, // 2.3b
+    PcrAccuracyError,      // 2.4
+    PtsError,              // 2.5
+    CatError,              // 2.6
     Count
 };
 
@@ -34,6 +41,13 @@ inline constexpr std::array<IndicatorInfo, kIndicatorCount> kIndicatorInfo{{
     {"1.4", "Continuity_count_error", 1},
     {"1.5", "PMT_error", 1},
     {"1.6", "PID_error", 1},
+    {"2.1", "Transport_error", 2},
+    {"2.2", "CRC_error", 2},
+    {"2.3a", "PCR_repetition_error", 2},
+    {"2.3b", "PCR_discontinuity_indicator_error", 2},
+    {"2.4", "PCR_accuracy_error", 2},
+    {"2.5", "PTS_error", 2},
+    {"2.6", "CAT_error", 2},
 }};
 
 inline const IndicatorInfo& info(Indicator i) { return kIndicatorInfo[static_cast<std::size_t>(i)]; }

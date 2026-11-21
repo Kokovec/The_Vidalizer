@@ -28,6 +28,10 @@ struct AnalyzerOptions {
     Time patInterval = 500ms;  // 1.3: max gap between PAT sections
     Time pmtInterval = 500ms;  // 1.5: max gap between PMT sections on each PMT PID
     Time pidTimeout = 5s;      // 1.6: "user specified period" for referenced PIDs
+    Time pcrRepetition = 40ms;          // 2.3a: max gap between PCRs on a PCR PID
+    Time pcrDiscontinuity = 100ms;      // 2.3b: a larger jump (or any backwards) needs the discontinuity flag
+    Time pcrAccuracy = 500ns;           // 2.4: max PCR error (constant-bitrate streams)
+    Time ptsInterval = 700ms;           // 2.5: max gap between PTSs on a video/audio PID
     Time bitrateWindow = 1s;
     Time alarmClearDelay = 1s; // one-off errors (CC, sync byte, ...) clear after this long without a repeat
     std::size_t maxEvents = 10000; // oldest error events are dropped beyond this
@@ -45,6 +49,11 @@ struct PidStats {
     Time firstSeen{0};
     Time lastSeen{0};
     double bitrate = 0.0; // bits/s over the last complete window
+
+    // PCR PIDs (2.3, 2.4)
+    Time pcrIntervalMax{0};             // largest gap between consecutive PCRs (by PCR value)
+    std::optional<double> pcrAccuracyNs; // largest |PCR error| seen; unset if never measured (VBR)
+    bool pcrConstantRate = false;        // the stream looked constant-bitrate at the last PCR
 };
 
 struct ProgramInfo {
@@ -106,6 +115,20 @@ private:
         std::uint64_t windowPackets = 0;
         SectionAssembler sections;
     };
+    // 2.3 / 2.4 per PCR PID.
+    struct PcrState {
+        std::optional<std::uint64_t> last; // 27 MHz
+        std::uint64_t lastPacket = 0;      // totalPackets_ at that PCR
+        std::uint64_t unwrapped = 0;       // last PCR, unwrapped (continues past 2^33 wrap)
+        // Least-squares fit of PCR against packet position over the last ~1 s, for 2.4.
+        struct Point {
+            double packet; // packets since the window origin
+            double ticks;  // 27 MHz since the window origin
+        };
+        std::deque<Point> window;
+        std::uint64_t originPacket = 0;
+        std::uint64_t originTicks = 0;
+    };
     enum class CcResult { Ok, Duplicate, Error };
 
     // FramerListener
@@ -116,6 +139,10 @@ private:
 
     CcResult checkContinuity(const TsPacket& p, PidState& st, PidStats& stats);
     void onSection(Pid pid, std::span<const std::uint8_t> section);
+    bool isSectionPid(Pid pid) const; // PSI/SI PIDs whose sections are reassembled (CRC checks)
+    void checkPcr(const TsPacket& p, PidStats& stats);
+    void checkPcrAccuracy(Pid pid, PcrState& st, PidStats& stats);
+    void checkPes(const TsPacket& p);
     void handlePat(std::span<const std::uint8_t> section, const SectionHeader& h);
     void commitPat();
     void handlePmt(Pid pid, std::span<const std::uint8_t> section);
@@ -184,6 +211,13 @@ private:
     std::map<Pid, Time> pmtDeadlines_; // per PMT PID referenced by the PAT
     std::map<Pid, Time> pidDeadlines_; // per PID referenced by the PMTs
     Time nextTimerCheck_{0};
+
+    // Priority 2
+    std::map<Pid, PcrState> pcr_;         // per PCR PID referenced by the PMTs (2.3, 2.4)
+    std::map<Pid, std::uint8_t> esTypes_; // video/audio PIDs from the PMTs, for 2.5
+    std::map<Pid, Time> ptsDeadlines_;    // from each such PID's first PES start (2.5)
+    bool catSeen_ = false;                // 2.6
+    Time nextCatError_{0};
 };
 
 } // namespace vid::core

@@ -93,6 +93,16 @@ bool isVideoStreamType(std::uint8_t t)
     }
 }
 
+bool isAudioStreamType(std::uint8_t t)
+{
+    switch (t) {
+    case 0x03: case 0x04: case 0x0F: case 0x11: case 0x1C: case 0x81: case 0x87:
+        return true;
+    default:
+        return false;
+    }
+}
+
 const char* streamTypeName(std::uint8_t t)
 {
     switch (t) {

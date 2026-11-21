@@ -107,7 +107,7 @@ void printSrt(const SrtStats& s)
 void printAlarm(const AlarmEvent& e)
 {
     const bool raised = e.transition == AlarmTransition::Raised;
-    std::printf("%10.3f s  %-5s %s %-22s", seconds(e.time), raised ? "RAISE" : "CLEAR", info(e.indicator).id,
+    std::printf("%10.3f s  %-5s %-4s %-34s", seconds(e.time), raised ? "RAISE" : "CLEAR", info(e.indicator).id,
                 info(e.indicator).name);
     if (e.pid) std::printf(" PID 0x%04X", *e.pid);
     if (raised)
@@ -154,19 +154,35 @@ void printReport(const Analyzer& a, std::size_t maxEvents)
                     describePid(pid, a.programs(), a.networkPid()).c_str());
     }
 
-    std::puts("\nTR 101 290 Priority 1");
-    for (std::size_t i = 0; i < kIndicatorCount; ++i) {
-        const auto ind = static_cast<Indicator>(i);
-        const auto& st = a.indicator(ind);
-        std::printf("  %s %-24s %8llu  %s\n", info(ind).id, info(ind).name,
-                    static_cast<unsigned long long>(st.count), st.count ? "FAIL" : "ok");
+    // PCR PIDs: interval and accuracy (2.3, 2.4).
+    bool anyPcr = false;
+    for (const auto& [pid, s] : a.pids()) {
+        if (s.pcrIntervalMax == Time{0}) continue;
+        if (!anyPcr) std::puts("\nPCR");
+        anyPcr = true;
+        std::printf("  0x%04X  max interval %.1f ms", pid, seconds(s.pcrIntervalMax) * 1000);
+        if (s.pcrAccuracyNs)
+            std::printf(", accuracy within %.0f ns%s\n", *s.pcrAccuracyNs, s.pcrConstantRate ? "" : " (now variable-bitrate)");
+        else
+            std::puts(", accuracy not measured (variable bitrate)");
+    }
+
+    for (int priority = 1; priority <= 2; ++priority) {
+        std::printf("\nTR 101 290 Priority %d\n", priority);
+        for (std::size_t i = 0; i < kIndicatorCount; ++i) {
+            const auto ind = static_cast<Indicator>(i);
+            if (info(ind).priority != priority) continue;
+            const auto& st = a.indicator(ind);
+            std::printf("  %-4s %-34s %8llu  %s\n", info(ind).id, info(ind).name,
+                        static_cast<unsigned long long>(st.count), st.count ? "FAIL" : "ok");
+        }
     }
 
     const auto active = a.activeAlarms();
     if (!active.empty()) {
         std::printf("\nAlarms still active at end (%zu)\n", active.size());
         for (const auto& al : active) {
-            std::printf("  %s %-22s", info(al.indicator).id, info(al.indicator).name);
+            std::printf("  %-4s %-34s", info(al.indicator).id, info(al.indicator).name);
             if (al.pid) std::printf(" PID 0x%04X", *al.pid);
             std::printf("  since %.3f s, %llu errors  %s\n", seconds(al.raisedAt),
                         static_cast<unsigned long long>(al.errors), al.detail.c_str());
@@ -178,7 +194,7 @@ void printReport(const Analyzer& a, std::size_t maxEvents)
         std::size_t n = 0;
         for (const auto& e : a.events()) {
             if (n++ == maxEvents) break;
-            std::printf("  %10.3f s  %s %-22s", seconds(e.time), info(e.indicator).id, info(e.indicator).name);
+            std::printf("  %10.3f s  %-4s %-34s", seconds(e.time), info(e.indicator).id, info(e.indicator).name);
             if (e.pid) std::printf(" PID 0x%04X", *e.pid);
             std::printf("  %s\n", e.detail.c_str());
         }

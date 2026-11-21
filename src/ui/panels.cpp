@@ -44,6 +44,40 @@ std::string pidText(std::optional<Pid> pid) { return pid ? std::format("0x{:04X}
 
 bool hasData(const app::Snapshot& s) { return s.totalPackets > 0; }
 
+// What each indicator checks, as implemented (tooltips in the TR 101 290 panel).
+const char* indicatorRule(Indicator i)
+{
+    switch (i) {
+    case Indicator::TsSyncLoss: return "Sync lost: 2 consecutive corrupted sync bytes (regained after 5 good ones).";
+    case Indicator::SyncByteError: return "A sync byte other than 0x47 while in sync.";
+    case Indicator::PatError:
+        return "No PAT section on PID 0x0000 for more than 0.5 s, a table_id other than 0x00\n"
+               "on PID 0x0000, or PID 0x0000 scrambled.";
+    case Indicator::ContinuityCountError:
+        return "continuity_counter out of order: a lost packet, or a packet repeated more than once.\n"
+               "Packets without payload, PID 0x1FFF and the discontinuity_indicator are exempt.";
+    case Indicator::PmtError: return "No PMT section on a PMT PID for more than 0.5 s, or the PMT PID scrambled.";
+    case Indicator::PidError:
+        return "A PID referenced in a PMT (stream or PCR) absent for more than 5 s.";
+    case Indicator::TransportError: return "transport_error_indicator set in a packet header.";
+    case Indicator::CrcError: return "CRC error in a CAT, PAT, PMT, NIT, EIT, BAT, SDT or TOT section.";
+    case Indicator::PcrRepetitionError: return "More than 40 ms between consecutive PCRs on a PCR PID.";
+    case Indicator::PcrDiscontinuityError:
+        return "A PCR more than 100 ms after the previous one, or earlier than it,\n"
+               "without the discontinuity_indicator.";
+    case Indicator::PcrAccuracyError:
+        return "A PCR more than 500 ns from the time its position in the stream implies.\n"
+               "Only judged when the stream is constant-bitrate (fit over the last second).";
+    case Indicator::PtsError:
+        return "No PTS for more than 700 ms on a video or audio PID that's flowing\n"
+               "(a PID that stopped is 1.6; a scrambled one can't be read).";
+    case Indicator::CatError:
+        return "Scrambled packets but no CAT (PID 0x0001), or a table_id other than 0x01 on PID 0x0001.";
+    case Indicator::Count: break;
+    }
+    return "";
+}
+
 ImVec4 levelColor(spdlog::level::level_enum level)
 {
     switch (level) {
@@ -445,9 +479,13 @@ void App::drawTr101290Panel()
         return;
     }
 
-    ImGui::SeparatorText("Priority 1");
+    // 2.4 only applies to constant-bitrate streams: say so instead of showing a green 0.
+    const bool accuracyMeasured = std::any_of(snap_.pids.begin(), snap_.pids.end(),
+                                              [](const auto& kv) { return kv.second.pcrAccuracyNs.has_value(); });
     const ImGuiTableFlags flags = ImGuiTableFlags_RowBg | ImGuiTableFlags_BordersInnerH | ImGuiTableFlags_SizingFixedFit;
-    if (ImGui::BeginTable("p1", 5, flags)) {
+    for (int priority = 1; priority <= 2; ++priority) {
+        ImGui::SeparatorText(priority == 1 ? "Priority 1" : "Priority 2");
+        if (!ImGui::BeginTable(priority == 1 ? "p1" : "p2", 5, flags)) continue;
         ImGui::TableSetupColumn("##status");
         ImGui::TableSetupColumn("Id");
         ImGui::TableSetupColumn("Indicator", ImGuiTableColumnFlags_WidthStretch);
@@ -457,10 +495,12 @@ void App::drawTr101290Panel()
 
         for (std::size_t i = 0; i < core::kIndicatorCount; ++i) {
             const auto ind = static_cast<Indicator>(i);
+            if (core::info(ind).priority != priority) continue;
             const auto& stats = snap_.indicators[i];
             const bool active = std::any_of(snap_.activeAlarms.begin(), snap_.activeAlarms.end(),
                                             [&](const core::ActiveAlarm& a) { return a.indicator == ind; });
-            const ImVec4 color = active ? kRed : stats.count ? kAmber : kGreen;
+            const bool notApplicable = ind == Indicator::PcrAccuracyError && stats.count == 0 && !accuracyMeasured;
+            const ImVec4 color = active ? kRed : stats.count ? kAmber : notApplicable ? kGrey : kGreen;
 
             ImGui::TableNextRow();
             ImGui::TableNextColumn();
@@ -471,17 +511,22 @@ void App::drawTr101290Panel()
             ImGui::TextUnformatted(core::info(ind).id);
             ImGui::TableNextColumn();
             ImGui::TextUnformatted(core::info(ind).name);
+            ImGui::SetItemTooltip("%s", indicatorRule(ind));
             ImGui::TableNextColumn();
             if (stats.count)
                 ImGui::TextColored(color, "%llu", static_cast<unsigned long long>(stats.count));
-            else
+            else if (notApplicable) {
+                ImGui::TextDisabled("n/a (VBR)");
+                ImGui::SetItemTooltip("No PCR PID looked constant-bitrate, so PCR accuracy can't be judged:\n"
+                                      "in a variable-bitrate stream a PCR's position says nothing about its time.");
+            } else
                 ImGui::TextDisabled("0");
             ImGui::TableNextColumn();
             ImGui::TextUnformatted(stats.lastTime ? formatTime(*stats.lastTime).c_str() : "");
         }
         ImGui::EndTable();
     }
-    ImGui::TextDisabled("Red: alarm active   Amber: errors earlier   Green: no errors");
+    ImGui::TextDisabled("Red: alarm active   Amber: errors earlier   Green: no errors   Grey: not applicable");
     ImGui::End();
 }
 

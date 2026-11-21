@@ -2,12 +2,21 @@
 
 #include "core/log.h"
 
+#include <algorithm>
+#include <cmath>
 #include <format>
 
 namespace vid::core {
 
 namespace {
 constexpr Time kTimerResolution = 10ms;
+constexpr Pid kCatPid = 0x0001;
+constexpr Time kCatErrorRepeat = 1s;       // 2.6: scrambled packets without a CAT, at most once a second
+constexpr double kAccuracyWindowTicks = 27e6; // 2.4: fit over the last 1 s of PCRs
+constexpr std::size_t kAccuracyMinPcrs = 10;
+constexpr double kConstantRateTolerance = 0.02; // 2.4: interval rates within 2% of the fit = constant bitrate
+
+double toNs(Time t) { return static_cast<double>(std::chrono::duration_cast<std::chrono::nanoseconds>(t).count()); }
 
 long long toMs(Time t) { return std::chrono::duration_cast<std::chrono::milliseconds>(t).count(); }
 double toSec(Time t) { return std::chrono::duration<double>(t).count(); }
@@ -59,6 +68,11 @@ void Analyzer::onSyncLost()
         st.duplicates = 0;
         st.sections.reset();
     }
+    // Nor PCR intervals or positions (bytes were skipped while hunting).
+    for (auto& [pid, st] : pcr_) {
+        st.last.reset();
+        st.window.clear();
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -98,10 +112,13 @@ void Analyzer::onPacket(std::span<const std::uint8_t> raw)
     stats.lastSeen = now_;
     ++st.windowPackets;
     ++windowPackets_;
-    if (p.transportError) ++stats.transportErrors;
     if (p.scrambling) ++stats.scrambledPackets;
     if (p.af.pcr) ++stats.pcrCount;
     if (p.malformed) ++stats.malformed;
+    if (p.transportError) { // 2.1
+        ++stats.transportErrors;
+        raise(Indicator::TransportError, p.pid, "transport_error_indicator set");
+    }
 
     const CcResult cc = checkContinuity(p, st, stats);
 
@@ -111,6 +128,20 @@ void Analyzer::onPacket(std::span<const std::uint8_t> raw)
             raise(Indicator::PatError, p.pid, "PID 0x0000 is scrambled");
         else if (pmtPid)
             raise(Indicator::PmtError, p.pid, "PMT PID is scrambled");
+        // 2.6: scrambled packets need a CAT to say how to descramble them.
+        if (!catSeen_ && now_ >= nextCatError_) {
+            raise(Indicator::CatError, kCatPid, std::format("scrambled packets (PID 0x{:04X}) but no CAT", p.pid),
+                  ErrorKind::Condition);
+            nextCatError_ = now_ + kCatErrorRepeat;
+        }
+    }
+
+    if (p.af.pcr && !p.malformed && pcr_.contains(p.pid)) checkPcr(p, stats);
+    if (p.pusi && p.hasPayload() && !p.malformed && esTypes_.contains(p.pid)) {
+        if (p.scrambling) // the PES header is scrambled too: its PTS can't be judged
+            ptsDeadlines_[p.pid] = now_ + options_.ptsInterval;
+        else
+            checkPes(p);
     }
 
     if (auto d = pidDeadlines_.find(p.pid); d != pidDeadlines_.end()) {
@@ -118,8 +149,7 @@ void Analyzer::onPacket(std::span<const std::uint8_t> raw)
         if (!alarms_.empty()) clearCondition(Indicator::PidError, p.pid);
     }
 
-    if ((p.pid == kPatPid || pmtPid) && cc != CcResult::Duplicate && !p.malformed &&
-        p.scrambling == 0 && !p.transportError) {
+    if (isSectionPid(p.pid) && cc != CcResult::Duplicate && !p.malformed && p.scrambling == 0 && !p.transportError) {
         const Pid pid = p.pid;
         st.sections.push(p, [this, pid](std::span<const std::uint8_t> s) { onSection(pid, s); });
     }
@@ -170,12 +200,33 @@ Analyzer::CcResult Analyzer::checkContinuity(const TsPacket& p, PidState& st, Pi
 // PSI (1.3, 1.5)
 // ---------------------------------------------------------------------------
 
+// 2.2 covers the CAT, PAT, PMT, NIT, EIT, BAT, SDT and TOT.
+bool Analyzer::isSectionPid(Pid pid) const
+{
+    return pid == kPatPid || pid == kCatPid || isPmtPid(pid) || pid == 0x0010 || pid == 0x0011 || pid == 0x0012 ||
+           pid == 0x0014 || (networkPid_ && pid == *networkPid_);
+}
+
 void Analyzer::onSection(Pid pid, std::span<const std::uint8_t> section)
 {
     const auto h = parseSectionHeader(section);
     if (!h) return;
-    if (h->syntaxIndicator && !sectionCrcValid(section)) {
-        ++pidStats_[pid].crcErrors; // counted for 2.2 CRC_error later
+    // Long-form sections carry a CRC_32; so does the TOT (table_id 0x73), though it's
+    // short-form. The TDT (0x70) has none.
+    const bool hasCrc = h->syntaxIndicator || h->tableId == 0x73;
+    if (hasCrc && !sectionCrcValid(section)) { // 2.2; the section is not used
+        ++pidStats_[pid].crcErrors;
+        raise(Indicator::CrcError, pid, std::format("CRC error in a section with table_id 0x{:02X}", h->tableId));
+        return;
+    }
+
+    if (pid == kCatPid) { // 2.6
+        if (h->tableId != 0x01) {
+            raise(Indicator::CatError, pid, std::format("table_id 0x{:02X} on PID 0x0001", h->tableId));
+        } else {
+            catSeen_ = true;
+            clearCondition(Indicator::CatError, kCatPid);
+        }
         return;
     }
 
@@ -284,6 +335,137 @@ void Analyzer::rebuildPidDeadlines()
         for (const auto& es : prog.pmt->streams) add(es.pid);
     }
     pidDeadlines_ = std::move(next);
+
+    // Priority 2: PCR PIDs (2.3, 2.4) and video/audio PIDs (2.5). Keep the state of
+    // PIDs still referenced.
+    std::map<Pid, PcrState> pcr;
+    std::map<Pid, std::uint8_t> es;
+    for (const auto& [num, prog] : programs_) {
+        if (!prog.pmt) continue;
+        if (prog.pmt->pcrPid != kNullPid) {
+            auto old = pcr_.find(prog.pmt->pcrPid);
+            pcr[prog.pmt->pcrPid] = old != pcr_.end() ? std::move(old->second) : PcrState{};
+        }
+        for (const auto& s : prog.pmt->streams)
+            if (isVideoStreamType(s.streamType) || isAudioStreamType(s.streamType)) es[s.pid] = s.streamType;
+    }
+    pcr_ = std::move(pcr);
+    esTypes_ = std::move(es);
+    std::erase_if(ptsDeadlines_, [this](const auto& kv) { return !esTypes_.contains(kv.first); });
+}
+
+// ---------------------------------------------------------------------------
+// PCR (2.3a, 2.3b, 2.4) and PTS (2.5)
+// ---------------------------------------------------------------------------
+
+void Analyzer::checkPcr(const TsPacket& p, PidStats& stats)
+{
+    PcrState& st = pcr_[p.pid];
+    const std::uint64_t pcr = *p.af.pcr;
+    const std::uint64_t packet = totalPackets_;
+    auto restart = [&] {
+        st.last = pcr;
+        st.lastPacket = packet;
+        st.unwrapped = pcr;
+        st.originPacket = packet;
+        st.originTicks = pcr;
+        st.window.clear();
+        st.window.push_back({0.0, 0.0});
+    };
+    if (!st.last || p.af.discontinuity) { // a flagged discontinuity: any jump is allowed
+        restart();
+        return;
+    }
+
+    constexpr std::uint64_t kWrap = PcrClock::kPcrWrap;
+    const std::uint64_t forward = (pcr + kWrap - *st.last) % kWrap;
+    const bool backwards = forward > kWrap / 2;
+    const double deltaNs = backwards ? -static_cast<double>(kWrap - forward) * 1000.0 / 27.0
+                                     : static_cast<double>(forward) * 1000.0 / 27.0;
+
+    if (backwards || deltaNs > toNs(options_.pcrDiscontinuity)) { // 2.3b
+        raise(Indicator::PcrDiscontinuityError, p.pid,
+              std::format("PCR {} {:.1f} ms without discontinuity_indicator", backwards ? "went back" : "jumped",
+                          std::abs(deltaNs) / 1e6));
+        restart();
+        return;
+    }
+    const Time interval{static_cast<std::int64_t>(deltaNs)};
+    stats.pcrIntervalMax = std::max(stats.pcrIntervalMax, interval);
+    if (interval > options_.pcrRepetition) // 2.3a
+        raise(Indicator::PcrRepetitionError, p.pid,
+              std::format("PCR interval {:.1f} ms (limit {} ms)", deltaNs / 1e6, toMs(options_.pcrRepetition)));
+
+    st.last = pcr;
+    st.lastPacket = packet;
+    st.unwrapped += forward;
+    st.window.push_back(
+        {static_cast<double>(packet - st.originPacket), static_cast<double>(st.unwrapped - st.originTicks)});
+    checkPcrAccuracy(p.pid, st, stats);
+}
+
+// 2.4: a PCR should be within +-500 ns of the time its position in a constant-rate
+// stream implies. The rate comes from a least-squares fit of PCR against packet
+// position over the last second; the newest PCR's distance from the line is its
+// error. Only meaningful for constant bitrate: if the rate between consecutive PCRs
+// strays from the fit by more than 2%, the stream is variable-bitrate and the PCR
+// isn't judged.
+void Analyzer::checkPcrAccuracy(Pid pid, PcrState& st, PidStats& stats)
+{
+    auto& w = st.window;
+    while (w.size() > 2 && w.back().ticks - w.front().ticks > kAccuracyWindowTicks) w.pop_front();
+    if (w.size() < kAccuracyMinPcrs) return;
+
+    double mx = 0, my = 0;
+    for (const auto& pt : w) {
+        mx += pt.packet;
+        my += pt.ticks;
+    }
+    mx /= static_cast<double>(w.size());
+    my /= static_cast<double>(w.size());
+    double sxx = 0, sxy = 0;
+    for (const auto& pt : w) {
+        sxx += (pt.packet - mx) * (pt.packet - mx);
+        sxy += (pt.packet - mx) * (pt.ticks - my);
+    }
+    if (sxx <= 0) return;
+    const double ticksPerPacket = sxy / sxx;
+
+    bool constantRate = ticksPerPacket > 0;
+    for (std::size_t i = 1; i < w.size() && constantRate; ++i) {
+        const double dp = w[i].packet - w[i - 1].packet;
+        if (dp <= 0) continue;
+        const double rate = (w[i].ticks - w[i - 1].ticks) / dp;
+        if (std::abs(rate / ticksPerPacket - 1.0) > kConstantRateTolerance) constantRate = false;
+    }
+    stats.pcrConstantRate = constantRate;
+    if (!constantRate) return;
+
+    const auto& last = w.back();
+    const double errorNs = (last.ticks - (my + ticksPerPacket * (last.packet - mx))) * 1000.0 / 27.0;
+    stats.pcrAccuracyNs = std::max(stats.pcrAccuracyNs.value_or(0.0), std::abs(errorNs));
+    if (std::abs(errorNs) > toNs(options_.pcrAccuracy))
+        raise(Indicator::PcrAccuracyError, pid,
+              std::format("PCR off by {:+.0f} ns (limit +-{:.0f} ns)", errorNs, toNs(options_.pcrAccuracy)));
+}
+
+// 2.5: video and audio PIDs need a PTS at least every 700 ms. Timed from the PID's
+// first PES start, so a PID that never appears is left to 1.6 PID_error.
+void Analyzer::checkPes(const TsPacket& p)
+{
+    const auto d = p.payload;
+    if (d.size() < 9 || d[0] != 0x00 || d[1] != 0x00 || d[2] != 0x01) return;
+    switch (d[3]) { // stream_ids without the optional PES header
+    case 0xBC: case 0xBE: case 0xBF: case 0xF0: case 0xF1: case 0xF2: case 0xF8: case 0xFF: return;
+    default: break;
+    }
+    const bool hasPts = (d[7] & 0x80) != 0;
+    if (!hasPts) {
+        ptsDeadlines_.try_emplace(p.pid, now_ + options_.ptsInterval);
+        return;
+    }
+    ptsDeadlines_[p.pid] = now_ + options_.ptsInterval;
+    if (!alarms_.empty()) clearCondition(Indicator::PtsError, p.pid);
 }
 
 // ---------------------------------------------------------------------------
@@ -310,6 +492,18 @@ void Analyzer::checkTimers()
                   std::format("referenced PID absent for more than {} ms", toMs(options_.pidTimeout)),
                   ErrorKind::Condition);
             deadline = now_ + options_.pidTimeout;
+        }
+    }
+    for (auto& [pid, deadline] : ptsDeadlines_) {
+        // Only while the PID is flowing (seen in the last half interval): a PID that
+        // stopped altogether is 1.6's job.
+        const auto seen = pidStats_.find(pid);
+        const bool flowing = seen != pidStats_.end() && now_ - seen->second.lastSeen < options_.ptsInterval / 2;
+        if (now_ > deadline && !flowing) deadline = now_ + options_.ptsInterval;
+        if (now_ > deadline) {
+            raise(Indicator::PtsError, pid, std::format("no PTS for more than {} ms", toMs(options_.ptsInterval)),
+                  ErrorKind::Condition);
+            deadline = now_ + options_.ptsInterval;
         }
     }
     expireAlarms();

@@ -126,8 +126,12 @@ TEST_CASE("alarms during a clip join it; a later alarm starts another, cut short
     o.sameAlarmHoldOff = Time{0}; // capture the repeat
     const auto clips = runCapture(packets, o);
     REQUIRE(clips.size() == 2);
-    CHECK(clips[0].alarms.size() == 2);
-    CHECK(clips[0].alarms[1].pid == Pid{0x101});
+    // Dropping a packet of the PCR PID also shifts its PCRs (2.4); only the CC alarms matter here.
+    std::vector<AlarmEvent> cc;
+    std::copy_if(clips[0].alarms.begin(), clips[0].alarms.end(), std::back_inserter(cc),
+                 [](const AlarmEvent& e) { return e.indicator == Indicator::ContinuityCountError; });
+    REQUIRE(cc.size() == 2);
+    CHECK(cc[1].pid == Pid{0x101});
     CHECK(clips[0].complete);
     CHECK(sec(clips[0].end) == doctest::Approx(4.0).epsilon(0.01));
 

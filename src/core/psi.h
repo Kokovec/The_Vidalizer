@@ -55,5 +55,7 @@ std::optional<Pmt> parsePmtSection(std::span<const std::uint8_t> section);
 const char* streamTypeName(std::uint8_t streamType);
 // MPEG-1/2, MPEG-4 part 2, H.264, HEVC, VVC and similar video stream_types.
 bool isVideoStreamType(std::uint8_t streamType);
+// MPEG-1/2 audio, AAC (ADTS, LATM), MPEG-4 audio, AC-3 and E-AC-3 (ATSC stream_types).
+bool isAudioStreamType(std::uint8_t streamType);
 
 } // namespace vid::core

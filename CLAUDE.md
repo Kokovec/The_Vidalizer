@@ -22,7 +22,7 @@ The first build of each preset also builds FFmpeg (a few minutes); it needs MSYS
   - `ts_packet`: header and adaptation field parsing, including PCR.
   - `section`: PSI section reassembly. `psi`: PAT/PMT parsing and CRC checks.
   - `pcr_clock`: stream time from the first PCR PID, extrapolated between PCRs from the last interval's packet rate. Used to time files read faster than real time. The extrapolation stops where the next PCR is due (one interval on), because in VBR streams (ffmpeg's default) the rate swings 50x between intervals and once ran the clock ahead into false PAT/PMT errors. If the PCR is over 1 s overdue (`kLatePcr`) the clock runs on, so a stopped PCR still lets timeouts fire.
-  - `analyzer`: per-PID counters, bitrates, PSI state, TR 101 290 Priority 1 checks (1.1–1.6) and an event log. Single-threaded.
+  - `analyzer`: per-PID counters, bitrates, PSI state, TR 101 290 Priority 1 (1.1–1.6) and Priority 2 (2.1–2.6) checks and an event log. Single-threaded. `PidStats` also holds PCR stats (max interval, accuracy, constant-rate flag).
   - `file_input`: file reading, with optional pacing at the PCR rate.
   - `udp_input`: UDP/RTP input (IPv4) using Winsock, with POSIX branches kept. It provides:
     - URL parsing
@@ -63,7 +63,7 @@ The first build of each preset also builds FFmpeg (a few minutes); it needs MSYS
 ## Purpose
 Streaming video analyzer with a GUI:
 - Reads MPEG-TS, both SPTS and MPTS.
-- Shows ETSI TR 101 290 measurements (Priority 1, 2 and 3 checks).
+- Shows ETSI TR 101 290 measurements (Priority 1, 2 and 3 checks; 1 and 2 done).
 - Shows stream metrics and analytics (bitrates, PIDs, PSI/SI tables, PCR, and so on).
 - Inputs (all required):
   - TS file: 188- or 204-byte packets, with optional real-time pacing.
@@ -74,8 +74,10 @@ Streaming video analyzer with a GUI:
 ## Decisions
 - UI: Dear ImGui (docking branch) + SDL3, using the SDL_Renderer backend, with ImPlot for graphs. These were chosen over a web UI for density and live-update speed. Keep the analysis engine free of UI code so a web or remote front end can be added later.
 - Dependencies: SDL3, ImGui, ImPlot, spdlog and libsrt are fetched with CMake FetchContent and pinned in `CMakeLists.txt`. SDL3 is built static from source, because the SDL3 in this machine's MSYS2 is a broken, unowned leftover. Don't use `find_package(SDL3)`.
+  - libsrt is built with `ENABLE_STDCXX_SYNC=OFF` (POSIX sync layer on winpthreads): the C++11 layer's `thread_local` error object, with MinGW's emulated TLS, was destroyed after its storage was freed when a thread that called libsrt exited (heap corruption).
   - libsrt v1.5.4 is built static (`srt_static`, wrapped by the `vid_srt` interface target, which adds its include dirs and the Windows libraries OpenSSL needs). Encryption uses MSYS2's OpenSSL 3, linked statically (`OPENSSL_ROOT_DIR` is derived from the compiler path). `CMAKE_POLICY_VERSION_MINIMUM 3.5` is needed for srt with CMake 4.
   - FFmpeg n7.1.1 is built with ExternalProject running `cmake/build_ffmpeg.sh` in MSYS2 bash (`VID_MSYS_BASH`): static, LGPL (no `--enable-gpl`), only avcodec (h264, hevc, mpeg1/2video decoders and parsers), swscale and avutil, always optimised. Installed to `build/<preset>/ffmpeg`, used through the `vid_ffmpeg` interface target. `.gitattributes` keeps `*.sh` LF. Linking FFmpeg statically means LGPL obligations if the app is distributed (allow relinking).
+- Debug builds define `_GLIBCXX_ASSERTIONS` for our targets (`vid_warnings`): bounds-checked span/vector/deque indexing.
 - The exe statically links the MinGW runtime. Release builds use the Windows GUI subsystem (no console window).
 - GUI:
   - The docking layout is saved to `vidalizer_layout.ini` in the working directory. If none is saved, or on View → Reset layout, the default layout is built.
@@ -100,7 +102,14 @@ Streaming video analyzer with a GUI:
   - CC: one duplicate packet is allowed; packets without payload, PID 0x1FFF, and packets with the discontinuity_indicator set are exempt. CC state resets after a sync loss.
   - 1.3 and 1.5 use the PAT_error_2 and PMT_error_2 rules: a 0.5 s limit, wrong table_id on PID 0, and scrambling.
   - 1.6 watches the elementary-stream and PCR PIDs listed in the PMTs, with a 5 s timeout by default.
-  - A timeout error repeats once per interval while the condition lasts. Sections with a bad CRC don't count as received; they're counted per PID for 2.2 later.
+  - A timeout error repeats once per interval while the condition lasts. Sections with a bad CRC don't count as received.
+  - 2.1: every packet with transport_error_indicator set.
+  - 2.2: sections are reassembled on PAT, CAT, PMT PIDs, NIT (0x0010 or the PAT's network PID), SDT/BAT (0x0011), EIT (0x0012) and TOT (0x0014); long-form sections and the TOT (0x73) carry a CRC.
+  - 2.3a/2.3b and 2.4 are measured on the PCR PIDs named in the PMTs, by PCR value (not arrival time). 2.3a: > 40 ms between PCRs. 2.3b: > 100 ms forward or any backwards step without the discontinuity_indicator (the flag allows any jump; both restart the accuracy fit).
+  - 2.4: least-squares fit of PCR against packet position over the last 1 s (>= 10 PCRs); the newest PCR's distance from the line is its error (limit 500 ns). Only judged when every interval's rate is within 2% of the fit (constant bitrate); VBR streams are "not measured", shown grey "n/a (VBR)" in the GUI.
+  - 2.5: video/audio PIDs from the PMTs (`isVideoStreamType`, `isAudioStreamType`; not 0x06 private data). Timed from the PID's first PES start; raised only while the PID is flowing (seen in the last 350 ms), so a stopped PID is left to 1.6. Scrambled PES starts reset the timer (the PTS can't be read).
+  - 2.6: scrambled packets while no CAT has been seen (raised at most once a second, a condition cleared by a CAT), or a table_id other than 0x01 on PID 0x0001.
+  - Priority 3 isn't implemented. Test files for real-world faults live outside the repo (`C:\Download\MPEGTS_Tests\testfiles`): mpegts-* exercise P1/P2 (pes-length and pts-dts-monotonicity aren't TR 101 290 checks), klv-* are KLV payload faults (not TS-level).
 - Alarms: each error is an `ErrorEvent`. Alarms are tracked per indicator and PID, and their raise/clear changes are `AlarmEvent`s. Both are delivered through callbacks called synchronously inside `feed()`.
   - Condition alarms clear when the condition ends: sync regained, PAT or PMT received, or a packet seen on the missing PID.
   - One-off alarms (CC, sync byte, wrong table_id, scrambled PSI) clear after `alarmClearDelay` (default 1 s) with no repeat.
@@ -115,4 +124,5 @@ Streaming video analyzer with a GUI:
 ## Status
 2026-11-21:
 - Done: the core engine, file input, CLI, raise/clear alarms, spdlog diagnostics, the GUI connected to the engine through `Session` with live panels, UDP/RTP input (unicast, multicast, SSM), SRT input (caller and listener, encryption) in the core, CLI and GUI, a video window (FFmpeg decoding), and error capture (TS clips around alarms) in the core, CLI and GUI.
-- Next: HTTP/HLS, the Priority 2 and 3 checks, and an alarm JSON log option in the GUI.
+- Priority 2 (2.1–2.6) is done in the core, CLI and GUI.
+- Next: HTTP/HLS, the Priority 3 checks, and an alarm JSON log option in the GUI.

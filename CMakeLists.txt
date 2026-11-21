@@ -56,7 +56,11 @@ if(NOT OPENSSL_ROOT_DIR) # the toolchain prefix, e.g. C:/msys64/mingw64
   get_filename_component(_toolchain_bin "${CMAKE_CXX_COMPILER}" DIRECTORY)
   get_filename_component(OPENSSL_ROOT_DIR "${_toolchain_bin}/.." ABSOLUTE)
 endif()
-set(ENABLE_STDCXX_SYNC ON CACHE BOOL "" FORCE)
+# Not the C++11 sync layer: it keeps the per-thread error in a `thread_local` object,
+# and with MinGW's emulated TLS its destructor can run after the TLS block is freed
+# (heap corruption when a thread that called libsrt exits). The POSIX layer uses a
+# pthread key (winpthreads), whose destructor runs safely.
+set(ENABLE_STDCXX_SYNC OFF CACHE BOOL "" FORCE)
 set(ENABLE_UNITTESTS OFF CACHE BOOL "" FORCE)
 set(ENABLE_BONDING OFF CACHE BOOL "" FORCE)
 set(ENABLE_CXX_DEPS OFF CACHE BOOL "" FORCE)
@@ -139,6 +143,8 @@ endif()
 
 function(vid_warnings target)
   target_compile_options(${target} PRIVATE -Wall -Wextra -Wpedantic)
+  # Debug: bounds-checked std::span/vector/deque/string indexing in our code.
+  target_compile_definitions(${target} PRIVATE $<$<CONFIG:Debug>:_GLIBCXX_ASSERTIONS>)
 endfunction()
 
 # Static-link the MinGW runtime so executables run without MSYS2 on PATH.
@@ -241,6 +247,7 @@ if(VIDALIZER_BUILD_TESTS)
     tests/test_logging.cpp
     tests/test_main.cpp
     tests/test_parsing.cpp
+    tests/test_priority2.cpp
     tests/test_session.cpp
     tests/test_srt.cpp
     tests/test_tr101290.cpp

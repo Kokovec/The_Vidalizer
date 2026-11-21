@@ -151,11 +151,24 @@ inline ProgramSpec defaultProgram(std::uint16_t number = 1, Pid base = 0x100)
             {{0x1B, static_cast<Pid>(base + 1)}, {0x0F, static_cast<Pid>(base + 2)}}};
 }
 
+// A PES header with a PTS (90 kHz), padded to `size` bytes with 0xAA.
+inline Bytes pesWithPts(std::uint8_t streamId, std::uint64_t pts, std::size_t size)
+{
+    Bytes b{0x00, 0x00, 0x01, streamId, 0x00, 0x00, 0x80, 0x80, 0x05,
+            static_cast<std::uint8_t>(0x21 | ((pts >> 29) & 0x0E)), static_cast<std::uint8_t>(pts >> 22),
+            static_cast<std::uint8_t>(0x01 | ((pts >> 14) & 0xFE)), static_cast<std::uint8_t>(pts >> 7),
+            static_cast<std::uint8_t>(0x01 | ((pts << 1) & 0xFE))};
+    b.resize(size, 0xAA);
+    return b;
+}
+
 // Constant-bitrate stream: every 10 ms tick holds PSI (when due), one packet per
 // elementary stream (the PCR PID's packet carries an exact PCR), then null packets.
+// Every 40 ms each elementary stream's packet starts a PES with a PTS (2.5).
 inline std::vector<Packet> makeStream(const StreamSpec& spec)
 {
     constexpr std::uint64_t kPcrPerPacket = 27'000ull * StreamSpec::kTickMs / StreamSpec::kPacketsPerTick;
+    constexpr int kPesEveryMs = 40;
     std::vector<Packet> out;
     Packetizer pk;
     const Bytes esPayload(184, 0xAA);
@@ -170,13 +183,18 @@ inline std::vector<Packet> makeStream(const StreamSpec& spec)
         if (t % spec.patIntervalMs == 0) pk.section(out, core::kPatPid, pat);
         if (t % spec.pmtIntervalMs == 0)
             for (const auto& p : spec.programs) pk.section(out, p.pmtPid, makePmt(p.number, 0, p.pcrPid, p.streams));
+        const bool pesStart = t % kPesEveryMs == 0;
+        const std::uint64_t pts = static_cast<std::uint64_t>(t) * 90; // 90 kHz
         for (const auto& p : spec.programs) {
             for (auto [type, pid] : p.streams) {
+                const std::uint8_t streamId = (type == 0x01 || type == 0x02 || type == 0x1B || type == 0x24) ? 0xE0 : 0xC0;
                 if (pid == p.pcrPid) {
                     const std::uint64_t pcr = static_cast<std::uint64_t>(out.size()) * kPcrPerPacket;
-                    out.push_back(makePacket(pid, pk.nextCc(pid), pcrPayload, {.pcr = pcr}));
+                    out.push_back(makePacket(pid, pk.nextCc(pid), pesStart ? pesWithPts(streamId, pts, 176) : pcrPayload,
+                                             {.pusi = pesStart, .pcr = pcr}));
                 } else {
-                    out.push_back(makePacket(pid, pk.nextCc(pid), esPayload));
+                    out.push_back(makePacket(pid, pk.nextCc(pid), pesStart ? pesWithPts(streamId, pts, 184) : esPayload,
+                                             {.pusi = pesStart}));
                 }
             }
         }
