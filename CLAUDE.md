@@ -11,9 +11,10 @@ build\debug\vidalizer.exe [file.ts | udp://... | srt://...]  # GUI
 build\debug\vidalizer-cli.exe [options] file.ts | udp://[src@]addr:port[?iface=IP&encap=auto|udp|rtp] | rtp://... | srt://...
 #   srt://host:port (caller) | srt://[bind_ip]:port (listener)
 #     [?mode=caller|listener&streamid=&passphrase=&pbkeylen=16|24|32&latency=MS&adapter=IP&timeout=MS]
-#   options: --realtime --duration S --log alarms.jsonl --quiet --events N --interfaces -v|-vv --diag-log FILE
+#   options: --realtime --duration S --log alarms.jsonl --capture DIR --quiet --events N --interfaces -v|-vv --diag-log FILE
 ```
 Release: use the `mingw-release` preset (output in `build\release`).
+The first build of each preset also builds FFmpeg (a few minutes); it needs MSYS2's `make`, `nasm` (`mingw-w64-x86_64-nasm`) and `diffutils`.
 
 ## Layout
 - `src/core/`: the analysis engine (`vidalizer_core` static lib). It must not depend on UI code.
@@ -39,15 +40,18 @@ Release: use the `mingw-release` preset (output in `build\release`).
     - `SrtStats` (state, peer, connections, last error, key state, libsrt loss/retransmit/drop counters summed over connections, RTT, latency, buffer)
     - `run()`: non-blocking sockets with `srt_epoll_uwait`, 100 ms idle callbacks while connected or not.
     - libsrt is started once per process (`srt_cleanup` doesn't nest reliably). Its log goes to the core logger at debug level.
+  - `capture`: `ErrorCapture` keeps a ring of recent packets and, on each alarm raised, writes a .ts clip from 2 s before to 2 s after (`CaptureOptions`). Alarms raised during a clip join it. The clip starts at the last video key frame (random_access_indicator on a video PID, via `setVideoPidFilter`) up to 8 s before the pre-roll, so its video decodes. `advance()` ends a clip when a live input stalls; `finish()` writes a partial clip at end of input. At most 100 clips per session.
   - `alarm_log`: writes alarm transitions to a JSON-lines file, one object per line, flushed after each line.
   - `log.h`: `coreLog()` returns the spdlog "core" logger. Log notable events only, never per packet.
   - `describe`: `describePid()`, a short label for a PID ("PMT 1", "H.264/AVC (prog 1)").
+- `src/video/` (`vidalizer_video` lib, FFmpeg, no UI code):
+  - `video_decoder`: `VideoDecoder` decodes one PID (MPEG-1/2, H.264, HEVC) on its own thread: PES reassembly, `av_parser`, frame-threaded decoding, conversion to 8-bit 4:2:0 when needed. `pushPacket()` is cheap (queue, 32 MB; on overflow it drops the backlog and resyncs). Only the newest `Picture` is kept (`takePicture()`). `endOfStream()` drains the last pictures (frame threading holds several). FFmpeg's log goes to the core logger at debug, at most 10 lines/s.
 - `src/app/` (`vidalizer_app` lib, no UI code):
   - `logging`: spdlog setup shared by the GUI and the CLI. It creates the `app` (default), `ui` and `core` loggers sharing these sinks: colored stderr, a rotating file (5 MB × 3) and an in-memory ring buffer for the GUI Log panel.
-  - `session`: runs the input (`startFile`, `startUdp`, `startSrt`) and analyzer on a worker thread. `Snapshot::network` holds the `UdpStats` for UDP/RTP inputs, `Snapshot::srt` the `SrtStats`. A mutex guards the analyzer: the worker holds it per chunk; the UI takes a `Snapshot` copy and drains the queued alarm events and per-second `BitrateSample`s.
+  - `session`: runs the input (`startFile`, `startUdp`, `startSrt`) and analyzer on a worker thread. `Snapshot::network` holds the `UdpStats` for UDP/RTP inputs, `Snapshot::srt` the `SrtStats`. A mutex guards the analyzer: the worker holds it per chunk; the UI takes a `Snapshot` copy and drains the queued alarm events, per-second `BitrateSample`s and `CaptureClip`s. `setCapture()` applies to the next start. `setPacketTap()` gets every packet with its PMT stream_type (a PID table rebuilt when `Analyzer::psiVersion()` changes); the GUI feeds the video decoder from it.
 - `src/ui/` (GUI):
   - `app.cpp`: window, main loop, default dock layout (DockBuilder), menus, file dialog and drag-and-drop.
-  - `panels.cpp`: the Input, Overview, TR 101 290, PIDs, Alarms, Bitrate and Log panels.
+  - `panels.cpp`: the Input, Overview, TR 101 290, PIDs, Alarms, Bitrate, Log, Video and Captures panels.
   - `ui_util.h`: formatting helpers and UTF-8 path conversion.
   - Panels redraw from a snapshot refreshed at 10 Hz and never touch the analyzer directly.
 - `src/cli/`: `vidalizer-cli`, a headless report tool.
@@ -71,11 +75,14 @@ Streaming video analyzer with a GUI:
 - UI: Dear ImGui (docking branch) + SDL3, using the SDL_Renderer backend, with ImPlot for graphs. These were chosen over a web UI for density and live-update speed. Keep the analysis engine free of UI code so a web or remote front end can be added later.
 - Dependencies: SDL3, ImGui, ImPlot, spdlog and libsrt are fetched with CMake FetchContent and pinned in `CMakeLists.txt`. SDL3 is built static from source, because the SDL3 in this machine's MSYS2 is a broken, unowned leftover. Don't use `find_package(SDL3)`.
   - libsrt v1.5.4 is built static (`srt_static`, wrapped by the `vid_srt` interface target, which adds its include dirs and the Windows libraries OpenSSL needs). Encryption uses MSYS2's OpenSSL 3, linked statically (`OPENSSL_ROOT_DIR` is derived from the compiler path). `CMAKE_POLICY_VERSION_MINIMUM 3.5` is needed for srt with CMake 4.
+  - FFmpeg n7.1.1 is built with ExternalProject running `cmake/build_ffmpeg.sh` in MSYS2 bash (`VID_MSYS_BASH`): static, LGPL (no `--enable-gpl`), only avcodec (h264, hevc, mpeg1/2video decoders and parsers), swscale and avutil, always optimised. Installed to `build/<preset>/ffmpeg`, used through the `vid_ffmpeg` interface target. `.gitattributes` keeps `*.sh` LF. Linking FFmpeg statically means LGPL obligations if the app is distributed (allow relinking).
 - The exe statically links the MinGW runtime. Release builds use the Windows GUI subsystem (no console window).
 - GUI:
   - The docking layout is saved to `vidalizer_layout.ini` in the working directory. If none is saved, or on View → Reset layout, the default layout is built.
   - A file can be opened by passing it as a command-line argument (`vidalizer.exe file.ts`), dropping it on the window, using File → Open (Ctrl+O), or typing its path in the Input panel.
   - The initial window size is limited to 90% of the usable display area.
+  - Video window: the packet tap starts the decoder on the first video PID of the PMTs on the analysis thread (so a file read in milliseconds still shows video); the panel can pick another PID. Pictures go to an `SDL_PIXELFORMAT_IYUV` texture with a BT.601/709 limited/full colourspace, so the GPU converts. No A/V sync or audio: it shows the newest decoded picture. A red border marks a picture the decoder concealed errors in. Files read at full speed show only some pictures; real-time pacing plays them.
+  - Captures panel: on/off (applies to the next analysis), folder (default `%LOCALAPPDATA%\The_Vidalizer\captures`), list of clips with Play (analyzes the clip in real time, with capture off for that run). Session polling continues while the window is minimized.
   - Paths from SDL and ImGui are UTF-8, so convert them with `pathFromUtf8`; never pass them to `std::filesystem::path(std::string)`.
 
 - Network inputs:
@@ -100,9 +107,9 @@ Streaming video analyzer with a GUI:
   - GUI: logs to `%LOCALAPPDATA%\The_Vidalizer\logs\vidalizer.log` at debug level. In Debug builds it also logs to the console. Shown in the Log panel.
   - CLI: logs to stderr at warn level by default (`-v` info, `-vv` debug, `--diag-log FILE`). The report goes to stdout.
   - Tests turn logging off in `tests/test_main.cpp`.
-- Tests: synthetic streams for unit tests. For checks on real captures, generate files with ffmpeg (`C:\ffmpeg\bin`), using `-f mpegts -muxrate`, with `-program` for MPTS.
+- Tests: synthetic streams for unit tests. `tests/data/` holds 1 s H.264, MPEG-2 and 10-bit HEVC clips for the decoder tests (commands in its README; `VIDALIZER_TEST_DATA`). For checks on real captures, generate files with ffmpeg (`C:\ffmpeg\bin`), using `-f mpegts -muxrate`, with `-program` for MPTS.
 
 ## Status
 2026-11-21:
-- Done: the core engine, file input, CLI, raise/clear alarms, spdlog diagnostics, the GUI connected to the engine through `Session` with live panels, UDP/RTP input (unicast, multicast, SSM), and SRT input (caller and listener, encryption) in the core, CLI and GUI.
+- Done: the core engine, file input, CLI, raise/clear alarms, spdlog diagnostics, the GUI connected to the engine through `Session` with live panels, UDP/RTP input (unicast, multicast, SSM), SRT input (caller and listener, encryption) in the core, CLI and GUI, a video window (FFmpeg decoding), and error capture (TS clips around alarms) in the core, CLI and GUI.
 - Next: HTTP/HLS, the Priority 2 and 3 checks, and an alarm JSON log option in the GUI.

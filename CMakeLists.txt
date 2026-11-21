@@ -89,6 +89,41 @@ target_include_directories(imgui SYSTEM PUBLIC
 )
 target_link_libraries(imgui PUBLIC SDL3::SDL3-static)
 
+# Minimal static FFmpeg (decoders for the video window), built with its own
+# configure script through MSYS2's bash. Always optimised, whatever the build type.
+include(ExternalProject)
+set(VID_MSYS_BASH "C:/msys64/usr/bin/bash.exe" CACHE FILEPATH "MSYS2 bash, used to build FFmpeg")
+set(VID_FFMPEG_PREFIX "${CMAKE_BINARY_DIR}/ffmpeg")
+cmake_host_system_information(RESULT _vid_cores QUERY NUMBER_OF_LOGICAL_CORES)
+ExternalProject_Add(ffmpeg_ext
+  GIT_REPOSITORY    https://github.com/FFmpeg/FFmpeg.git
+  GIT_TAG           n7.1.1
+  GIT_SHALLOW       TRUE
+  GIT_PROGRESS      FALSE
+  UPDATE_DISCONNECTED TRUE
+  PREFIX            ${CMAKE_BINARY_DIR}/_deps/ffmpeg
+  CONFIGURE_COMMAND ""
+  BUILD_COMMAND     ${VID_MSYS_BASH} ${CMAKE_SOURCE_DIR}/cmake/build_ffmpeg.sh
+                    <SOURCE_DIR> <BINARY_DIR> ${VID_FFMPEG_PREFIX} ${_vid_cores}
+  INSTALL_COMMAND   ""
+  BUILD_BYPRODUCTS  ${VID_FFMPEG_PREFIX}/lib/libavcodec.a
+                    ${VID_FFMPEG_PREFIX}/lib/libswscale.a
+                    ${VID_FFMPEG_PREFIX}/lib/libavutil.a
+)
+file(MAKE_DIRECTORY ${VID_FFMPEG_PREFIX}/include)
+add_library(vid_ffmpeg INTERFACE)
+add_dependencies(vid_ffmpeg ffmpeg_ext)
+target_include_directories(vid_ffmpeg SYSTEM INTERFACE ${VID_FFMPEG_PREFIX}/include)
+target_link_libraries(vid_ffmpeg INTERFACE
+  ${VID_FFMPEG_PREFIX}/lib/libavcodec.a
+  ${VID_FFMPEG_PREFIX}/lib/libswscale.a
+  ${VID_FFMPEG_PREFIX}/lib/libavutil.a
+)
+if(WIN32)
+  target_link_libraries(vid_ffmpeg INTERFACE bcrypt ole32 user32)
+endif()
+target_link_libraries(vid_ffmpeg INTERFACE m atomic)
+
 # libsrt with its headers (srt doesn't export include directories) and the
 # system libraries static OpenSSL needs.
 add_library(vid_srt INTERFACE)
@@ -117,6 +152,7 @@ endfunction()
 add_library(vidalizer_core STATIC
   src/core/alarm_log.cpp
   src/core/analyzer.cpp
+  src/core/capture.cpp
   src/core/crc32.cpp
   src/core/describe.cpp
   src/core/file_input.cpp
@@ -134,6 +170,16 @@ if(WIN32)
   target_link_libraries(vidalizer_core PUBLIC ws2_32 iphlpapi) # Winsock, adapter list
 endif()
 vid_warnings(vidalizer_core)
+
+# ---------------------------------------------------------------------------
+# Video decoding for the video window (FFmpeg; no UI code)
+# ---------------------------------------------------------------------------
+add_library(vidalizer_video STATIC
+  src/video/video_decoder.cpp
+)
+target_include_directories(vidalizer_video PUBLIC src)
+target_link_libraries(vidalizer_video PUBLIC vidalizer_core PRIVATE vid_ffmpeg)
+vid_warnings(vidalizer_video)
 
 # ---------------------------------------------------------------------------
 # App layer shared by the GUI and the CLI: diagnostic logging setup and the
@@ -161,7 +207,7 @@ add_executable(vidalizer
 )
 vid_warnings(vidalizer)
 vid_static_runtime(vidalizer)
-target_link_libraries(vidalizer PRIVATE vidalizer_core vidalizer_app imgui)
+target_link_libraries(vidalizer PRIVATE vidalizer_core vidalizer_app vidalizer_video imgui)
 # GUI subsystem in Release (no console window); keep the console in Debug for logs.
 if(CMAKE_BUILD_TYPE STREQUAL "Release")
   set_target_properties(vidalizer PROPERTIES WIN32_EXECUTABLE TRUE)
@@ -191,6 +237,7 @@ if(VIDALIZER_BUILD_TESTS)
   enable_testing()
   add_executable(vidalizer_tests
     tests/test_alarms.cpp
+    tests/test_capture.cpp
     tests/test_logging.cpp
     tests/test_main.cpp
     tests/test_parsing.cpp
@@ -198,11 +245,13 @@ if(VIDALIZER_BUILD_TESTS)
     tests/test_srt.cpp
     tests/test_tr101290.cpp
     tests/test_udp.cpp
+    tests/test_video.cpp
   )
   vid_warnings(vidalizer_tests)
   # Tests use designated initializers that intentionally omit fields.
   target_compile_options(vidalizer_tests PRIVATE -Wno-missing-field-initializers)
   vid_static_runtime(vidalizer_tests)
-  target_link_libraries(vidalizer_tests PRIVATE vidalizer_core vidalizer_app vid_srt doctest::doctest)
+  target_link_libraries(vidalizer_tests PRIVATE vidalizer_core vidalizer_app vidalizer_video vid_srt doctest::doctest)
+  target_compile_definitions(vidalizer_tests PRIVATE VIDALIZER_TEST_DATA="${CMAKE_SOURCE_DIR}/tests/data")
   add_test(NAME vidalizer_tests COMMAND vidalizer_tests)
 endif()

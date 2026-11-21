@@ -727,4 +727,204 @@ void App::drawLogPanel()
     ImGui::End();
 }
 
+// ---------------------------------------------------------------------------
+// Video: the decoded picture of one video PID
+// ---------------------------------------------------------------------------
+
+void App::drawVideoPanel()
+{
+    ImGui::Begin("Video");
+
+    // Which PID to show.
+    struct Option {
+        Pid pid;
+        std::uint8_t type;
+        std::uint16_t program;
+    };
+    std::vector<Option> options;
+    for (const auto& [num, prog] : snap_.programs)
+        if (prog.pmt)
+            for (const auto& es : prog.pmt->streams)
+                if (video::codecForStreamType(es.streamType) != video::Codec::None)
+                    options.push_back({es.pid, es.streamType, num});
+    auto optionLabel = [](const Option& o) {
+        return std::format("0x{:04X}  {}  (program {})", o.pid, video::codecName(video::codecForStreamType(o.type)),
+                           o.program);
+    };
+    std::string current = "Auto";
+    if (videoPid_)
+        current = std::format("0x{:04X}", *videoPid_);
+    else if (videoActive_)
+        current = std::format("Auto: 0x{:04X}", videoActive_->pid);
+    ImGui::SetNextItemWidth(ImGui::CalcTextSize("Auto: 0x0000 (more)").x + ImGui::GetFrameHeight() * 2);
+    if (ImGui::BeginCombo("##vpid", current.c_str())) {
+        if (ImGui::Selectable("Auto (first video stream)", !videoPid_)) videoPid_.reset();
+        for (const auto& o : options)
+            if (ImGui::Selectable(optionLabel(o).c_str(), videoPid_ == o.pid)) videoPid_ = o.pid;
+        ImGui::EndCombo();
+    }
+    ImGui::SetItemTooltip("The video PID to decode. Auto picks the first video stream in the PMTs.");
+
+    const video::DecoderStats st = video_.stats();
+    if (st.width > 0) {
+        ImGui::SameLine();
+        ImGui::Text("%dx%d%s  %s", st.width, st.height, st.interlaced ? "i" : "", video::codecName(st.codec));
+        ImGui::SameLine();
+        ImGui::TextDisabled("%s  %s  %.1f fps", st.profile.c_str(), st.pixelFormat.c_str(), st.framesPerSecond);
+        ImGui::SetItemTooltip("Pictures decoded per second (faster than the stream when a file is read at full speed).");
+        ImGui::TextDisabled("%llu pictures, %llu key", static_cast<unsigned long long>(st.frames),
+                            static_cast<unsigned long long>(st.keyFrames));
+        ImGui::SameLine();
+        const bool bad = st.corruptFrames || st.decodeErrors;
+        ImGui::TextColored(bad ? kRed : kGrey, "%llu damaged, %llu decode errors",
+                           static_cast<unsigned long long>(st.corruptFrames),
+                           static_cast<unsigned long long>(st.decodeErrors));
+        ImGui::SetItemTooltip("Damaged: pictures the decoder had to conceal errors in.\n"
+                              "Decode errors: compressed frames it rejected.");
+        if (st.overflows) {
+            ImGui::SameLine();
+            ImGui::TextColored(kAmber, "%llu skips", static_cast<unsigned long long>(st.overflows));
+            ImGui::SetItemTooltip("The decoder fell behind and skipped ahead (the input is faster than real time).");
+        }
+    }
+    const bool fastFile = snap_.state == app::SessionState::Running && !snap_.network && !snap_.srt && !realtime_;
+    if (fastFile && videoActive_)
+        ImGui::TextColored(kAmber, "Reading faster than real time: turn on Real-time pacing to watch the video.");
+
+    const ImVec2 avail = ImGui::GetContentRegionAvail();
+    if (havePicture_ && videoTexture_ && avail.x > 1 && avail.y > 1) {
+        const double aspect = picture_.displayAspect > 0 ? picture_.displayAspect
+                                                         : static_cast<double>(picture_.width) / picture_.height;
+        float w = avail.x;
+        float h = static_cast<float>(w / aspect);
+        if (h > avail.y) {
+            h = avail.y;
+            w = static_cast<float>(h * aspect);
+        }
+        const ImVec2 pos = ImGui::GetCursorPos();
+        ImGui::SetCursorPos(ImVec2(pos.x + (avail.x - w) / 2, pos.y + (avail.y - h) / 2));
+        ImGui::Image(ImTextureRef(static_cast<ImTextureID>(reinterpret_cast<std::intptr_t>(videoTexture_))),
+                     ImVec2(w, h));
+        if (picture_.corrupt) // the decoder concealed errors in this picture
+            ImGui::GetWindowDrawList()->AddRect(ImGui::GetItemRectMin(), ImGui::GetItemRectMax(),
+                                                ImGui::GetColorU32(kRed), 0.0f, 0, 3.0f);
+    } else {
+        std::string status;
+        if (snap_.state == app::SessionState::Idle)
+            status = "Open a file or start receiving to see the video.";
+        else if (!st.lastError.empty() && st.frames == 0)
+            status = "Video: " + st.lastError;
+        else if (videoActive_)
+            status = st.pesPackets ? "Waiting for a picture (a key frame)..." : "Waiting for video data...";
+        else if (!snap_.programs.empty())
+            status = "No video stream we can decode (MPEG-2, H.264 or HEVC) in the PMTs.";
+        else
+            status = "Waiting for the PMT...";
+        const ImVec2 size = ImGui::CalcTextSize(status.c_str());
+        const ImVec2 pos = ImGui::GetCursorPos();
+        ImGui::SetCursorPos(ImVec2(pos.x + std::max(0.0f, (avail.x - size.x) / 2), pos.y + std::max(0.0f, (avail.y - size.y) / 2)));
+        ImGui::TextDisabled("%s", status.c_str());
+    }
+    ImGui::End();
+}
+
+// ---------------------------------------------------------------------------
+// Captures: clips saved around alarms
+// ---------------------------------------------------------------------------
+
+void App::drawCapturesPanel()
+{
+    ImGui::Begin("Captures");
+    const bool running = snap_.state == app::SessionState::Running;
+
+    ImGui::Checkbox("Capture each alarm", &captureEnabled_);
+    ImGui::SetItemTooltip("When an alarm is raised, save the TS from 2 s before to 2 s after it as a .ts clip.\n"
+                          "The clip starts at the last video key frame before that (up to 8 s earlier) so the\n"
+                          "video can be decoded. Other alarms during the clip go in the same clip.\n"
+                          "Applies to the next analysis started.");
+    ImGui::SameLine();
+    if (!running)
+        ImGui::TextDisabled("2 s before + 2 s after");
+    else if (!snap_.captureEnabled)
+        ImGui::TextDisabled("off for this analysis");
+    else if (snap_.captureRecording)
+        ImGui::TextColored(kRed, "Recording a clip...");
+    else
+        ImGui::TextColored(kGreen, "Armed (%zu captured)", snap_.captureClips);
+
+    ImGui::BeginDisabled(running);
+    ImGui::SetNextItemWidth(-ImGui::CalcTextSize("Open").x - ImGui::GetStyle().ItemSpacing.x - ImGui::GetStyle().FramePadding.x * 2);
+    ImGui::InputText("##capdir", captureDir_, sizeof(captureDir_));
+    ImGui::SetItemTooltip("Folder for the clips (created when needed).");
+    ImGui::EndDisabled();
+    ImGui::SameLine();
+    if (ImGui::Button("Open")) openFolder(pathFromUtf8(captureDir_));
+
+    if (clips_.empty()) {
+        ImGui::TextDisabled("No clips yet.");
+        ImGui::End();
+        return;
+    }
+    const ImGuiTableFlags flags = ImGuiTableFlags_RowBg | ImGuiTableFlags_BordersInnerV | ImGuiTableFlags_ScrollY |
+                                  ImGuiTableFlags_SizingFixedFit;
+    if (ImGui::BeginTable("clips", 5, flags)) {
+        ImGui::TableSetupScrollFreeze(0, 1);
+        ImGui::TableSetupColumn("At");
+        ImGui::TableSetupColumn("Alarm", ImGuiTableColumnFlags_WidthStretch);
+        ImGui::TableSetupColumn("Length");
+        ImGui::TableSetupColumn("Size");
+        ImGui::TableSetupColumn("##actions");
+        ImGui::TableHeadersRow();
+        std::optional<std::filesystem::path> play;
+        for (std::size_t n = clips_.size(); n-- > 0;) { // newest first
+            const core::CaptureClip& clip = clips_[n];
+            const core::AlarmEvent& first = clip.alarms.front();
+            ImGui::PushID(static_cast<int>(n));
+            ImGui::TableNextRow();
+            ImGui::TableNextColumn();
+            ImGui::TextUnformatted(formatTime(clip.triggerTime).c_str());
+            ImGui::TableNextColumn();
+            std::string alarm = std::format("{} {}", core::info(first.indicator).id, core::info(first.indicator).name);
+            if (first.pid) alarm += std::format("  PID 0x{:04X}", *first.pid);
+            if (clip.alarms.size() > 1) alarm += std::format("  +{} more", clip.alarms.size() - 1);
+            if (!clip.error.empty())
+                ImGui::TextColored(kRed, "%s: %s", alarm.c_str(), clip.error.c_str());
+            else
+                ImGui::TextUnformatted(alarm.c_str());
+            if (ImGui::BeginItemTooltip()) {
+                const auto name = clip.path.filename().u8string();
+                ImGui::TextUnformatted(reinterpret_cast<const char*>(name.c_str()));
+                for (const auto& e : clip.alarms) {
+                    ImGui::Text("%s  %s %s", formatTime(e.time).c_str(), core::info(e.indicator).id,
+                                core::info(e.indicator).name);
+                    if (e.pid) {
+                        ImGui::SameLine();
+                        ImGui::Text("PID 0x%04X", *e.pid);
+                    }
+                    ImGui::SameLine();
+                    ImGui::TextDisabled("%s", e.detail.c_str());
+                }
+                ImGui::EndTooltip();
+            }
+            ImGui::TableNextColumn();
+            ImGui::Text("%.1f s%s", seconds(clip.end - clip.start), clip.complete ? "" : " (cut short)");
+            ImGui::SetItemTooltip("%.1f s before the alarm%s, %.1f s after%s.", seconds(clip.triggerTime - clip.start),
+                                  clip.startsAtKeyFrame ? " (from the last key frame, so the video decodes)" : "",
+                                  seconds(clip.end - clip.triggerTime),
+                                  clip.complete ? "" : " (the input ended)");
+            ImGui::TableNextColumn();
+            ImGui::TextUnformatted(formatBytes(clip.bytes).c_str());
+            ImGui::TableNextColumn();
+            ImGui::BeginDisabled(!clip.error.empty());
+            if (ImGui::SmallButton("Play")) play = clip.path;
+            ImGui::SetItemTooltip("Analyze this clip in real time, with its video.\nStops the current analysis.");
+            ImGui::EndDisabled();
+            ImGui::PopID();
+        }
+        ImGui::EndTable();
+        if (play) playClip(*play);
+    }
+    ImGui::End();
+}
+
 } // namespace vid::ui

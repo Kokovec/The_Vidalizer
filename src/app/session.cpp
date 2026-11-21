@@ -105,10 +105,24 @@ void Session::prepare(std::string source, std::uint64_t sourceSize, const core::
 {
     std::lock_guard lock(mutex_);
     analyzer_ = std::make_unique<core::Analyzer>(analyzerOptions);
+    capture_.reset();
+    if (captureOptions_) {
+        capture_ = std::make_unique<core::ErrorCapture>(*captureOptions_);
+        capture_->setClipCallback([this](const core::CaptureClip& clip) {
+            pendingClips_.push_back(clip); // mutex_ held: called from feed()/advance()/finish()
+            if (pendingClips_.size() > 1000) pendingClips_.pop_front();
+        });
+        capture_->setVideoPidFilter([this](core::Pid pid) { return core::isVideoStreamType(streamTypeOf(pid)); });
+    }
     analyzer_->setAlarmCallback([this](const core::AlarmEvent& e) {
         // Runs inside feed()/advance(), so mutex_ is already held by the worker.
         pendingAlarms_.push_back(e);
         if (pendingAlarms_.size() > kMaxPending) pendingAlarms_.pop_front();
+        if (capture_) capture_->onAlarm(e);
+    });
+    analyzer_->setPacketCallback([this](std::span<const std::uint8_t> packet, core::Pid pid, core::Time t) {
+        if (capture_) capture_->onPacket(packet, pid, t);
+        if (tap_) tap_(packet, pid, streamTypeOf(pid), t);
     });
     source_ = std::move(source);
     sourceSize_ = sourceSize;
@@ -117,6 +131,8 @@ void Session::prepare(std::string source, std::uint64_t sourceSize, const core::
     srt_.reset();
     pendingAlarms_.clear();
     pendingSamples_.clear();
+    pendingClips_.clear();
+    streamTypesVersion_ = ~0ull; // a new analyzer starts its PSI version over
     nextSample_ = kSampleInterval;
 }
 
@@ -135,10 +151,11 @@ void Session::runFile(std::unique_ptr<core::FileInput> input, core::FileRunOptio
             std::lock_guard lock(mutex_);
             analyzer_->feed(chunk, arrival);
             bytesRead_ = input->position();
-            sampleBitrates();
+            afterFeed();
             return analyzer_->now();
         },
         options, &stop_);
+    finishCapture();
 
     const bool stopped = stop_.load();
     state_ = stopped ? SessionState::Stopped : SessionState::Finished;
@@ -153,16 +170,17 @@ void Session::runUdp(std::unique_ptr<core::UdpInput> input)
             analyzer_->feed(ts, arrival);
             bytesRead_ += ts.size();
             network_ = stats;
-            sampleBitrates();
+            afterFeed();
         },
         [this](core::Time now, const core::UdpStats& stats) {
             std::lock_guard lock(mutex_);
             analyzer_->advance(now); // timeouts and bitrates keep running while the input is quiet
             network_ = stats;
-            sampleBitrates();
+            afterFeed();
         },
         stop_);
     input->close();
+    finishCapture();
 
     // A live input only ends on request; anything else is a socket error (already logged).
     const bool stopped = stop_.load();
@@ -178,20 +196,57 @@ void Session::runSrt(std::unique_ptr<core::SrtInput> input)
             analyzer_->feed(ts, arrival);
             bytesRead_ += ts.size();
             srt_ = stats;
-            sampleBitrates();
+            afterFeed();
         },
         [this](core::Time now, const core::SrtStats& stats) {
             std::lock_guard lock(mutex_);
             analyzer_->advance(now); // a dropped connection raises the timeout alarms
             srt_ = stats;
-            sampleBitrates();
+            afterFeed();
         },
         stop_);
     input->close();
+    finishCapture();
 
     const bool stopped = stop_.load();
     state_ = stopped ? SessionState::Stopped : SessionState::Failed;
     spdlog::info("Analysis {}: {}", stopped ? "stopped" : "ended with an error", source_);
+}
+
+std::uint8_t Session::streamTypeOf(core::Pid pid)
+{
+    if (streamTypesVersion_ != analyzer_->psiVersion()) {
+        streamTypes_.fill(0);
+        for (const auto& [num, prog] : analyzer_->programs())
+            if (prog.pmt)
+                for (const auto& es : prog.pmt->streams) streamTypes_[es.pid & 0x1FFF] = es.streamType;
+        streamTypesVersion_ = analyzer_->psiVersion();
+    }
+    return streamTypes_[pid & 0x1FFF];
+}
+
+void Session::setCapture(std::optional<core::CaptureOptions> options)
+{
+    std::lock_guard lock(mutex_);
+    captureOptions_ = std::move(options);
+}
+
+void Session::setPacketTap(PacketTap tap)
+{
+    std::lock_guard lock(mutex_);
+    tap_ = std::move(tap);
+}
+
+void Session::afterFeed()
+{
+    if (capture_) capture_->advance(analyzer_->now());
+    sampleBitrates();
+}
+
+void Session::finishCapture()
+{
+    std::lock_guard lock(mutex_);
+    if (capture_) capture_->finish();
 }
 
 void Session::sampleBitrates()
@@ -219,6 +274,11 @@ Snapshot Session::snapshot() const
     s.sourceSize = sourceSize_;
     s.network = network_;
     s.srt = srt_;
+    if (capture_) {
+        s.captureEnabled = true;
+        s.captureRecording = capture_->recording();
+        s.captureClips = capture_->clipCount();
+    }
     if (!analyzer_) return s;
 
     const core::Analyzer& a = *analyzer_;
@@ -243,6 +303,13 @@ void Session::drainAlarms(std::vector<core::AlarmEvent>& out)
     std::lock_guard lock(mutex_);
     out.insert(out.end(), std::make_move_iterator(pendingAlarms_.begin()), std::make_move_iterator(pendingAlarms_.end()));
     pendingAlarms_.clear();
+}
+
+void Session::drainClips(std::vector<core::CaptureClip>& out)
+{
+    std::lock_guard lock(mutex_);
+    out.insert(out.end(), std::make_move_iterator(pendingClips_.begin()), std::make_move_iterator(pendingClips_.end()));
+    pendingClips_.clear();
 }
 
 void Session::drainBitrateSamples(std::vector<BitrateSample>& out)

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "app/session.h"
+#include "video/video_decoder.h"
 
 #include <chrono>
 #include <map>
@@ -11,6 +12,7 @@
 
 struct SDL_Window;
 struct SDL_Renderer;
+struct SDL_Texture;
 
 namespace vid::ui {
 
@@ -45,6 +47,8 @@ private:
     core::UdpEndpoint udpEndpointFromFields() const;
     core::SrtEndpoint srtEndpointFromFields() const;
     void refreshInterfaces();
+    void updateVideo();                               // decoder PID selection, texture upload
+    void playClip(const std::filesystem::path& path); // analyze a captured clip in real time
     int interfaceIndex(const std::string& address); // 0 if empty; adds unknown addresses
 
     // panels.cpp
@@ -61,6 +65,8 @@ private:
     void drawBitratePanel();
     void drawAlarmsPanel();
     void drawLogPanel();
+    void drawVideoPanel();
+    void drawCapturesPanel();
 
     SDL_Window* window_ = nullptr;
     SDL_Renderer* renderer_ = nullptr;
@@ -70,6 +76,29 @@ private:
     bool resetLayout_ = false;
     bool showImGuiDemo_ = false;
     bool showImPlotDemo_ = false;
+
+    // Video (declared before session_ so it outlives the session's packet tap)
+    video::VideoDecoder video_;
+    struct VideoChoice {
+        core::Pid pid;
+        std::uint8_t streamType;
+        bool operator==(const VideoChoice&) const = default;
+    };
+    std::optional<core::Pid> videoPid_;       // user's choice; nullopt = first video stream
+    std::atomic<bool> videoAuto_{true};       // !videoPid_, readable by the packet tap
+    std::optional<VideoChoice> videoActive_;  // what the decoder was started on
+    video::Picture picture_;
+    bool havePicture_ = false;
+    SDL_Texture* videoTexture_ = nullptr;
+    int videoTexWidth_ = 0, videoTexHeight_ = 0;
+    int videoTexColorspace_ = 0;
+    bool videoDrained_ = false; // endOfStream() sent for the finished file
+
+    // Error capture
+    bool captureEnabled_ = true;
+    char captureDir_[1024] = {};
+    bool suppressCaptureOnce_ = false; // playing a clip: don't capture clips of clips
+    std::vector<core::CaptureClip> clips_;
 
     // Analysis
     app::Session session_;

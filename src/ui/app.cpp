@@ -23,16 +23,23 @@ constexpr auto kSnapshotInterval = std::chrono::milliseconds(100); // panels ref
 constexpr std::size_t kMaxAlarmHistory = 20000;
 constexpr std::size_t kMaxSamples = 36000; // 10 h at one sample per second
 
-void openLogFolder()
+void openLogFolder() { openFolder(vid::logging::defaultLogDir()); }
+} // namespace
+
+void openFolder(const std::filesystem::path& dir)
 {
-    std::string url = "file:///" + vid::logging::defaultLogDir().generic_string();
+    std::error_code ec;
+    std::filesystem::create_directories(dir, ec);
+    const auto u8 = dir.generic_u8string();
+    const std::string url = "file:///" + std::string(reinterpret_cast<const char*>(u8.data()), u8.size());
     if (!SDL_OpenURL(url.c_str())) uiLog()->warn("Could not open {}: {}", url, SDL_GetError());
 }
-} // namespace
 
 App::~App()
 {
+    session_.setPacketTap({});
     session_.stop();
+    if (videoTexture_) SDL_DestroyTexture(videoTexture_);
     if (imguiReady_) {
         ImGui_ImplSDLRenderer3_Shutdown();
         ImGui_ImplSDL3_Shutdown();
@@ -99,6 +106,18 @@ bool App::init()
     imguiReady_ = true;
 
     refreshInterfaces();
+    std::snprintf(captureDir_, sizeof(captureDir_), "%s",
+                  utf8(vid::logging::defaultLogDir().parent_path() / "captures").c_str());
+    // Video packets go straight from the analysis thread to the decoder thread.
+    // In Auto, the first video PID of the PMTs starts the decoder right here, so a
+    // file read in milliseconds still gets its video decoded.
+    session_.setPacketTap([this](std::span<const std::uint8_t> packet, core::Pid pid, std::uint8_t streamType,
+                                 core::Time) {
+        if (videoAuto_.load(std::memory_order_relaxed) && !video_.pid() &&
+            video::codecForStreamType(streamType) != video::Codec::None)
+            video_.start(pid, streamType);
+        video_.pushPacket(packet, pid);
+    });
     return true;
 }
 
@@ -116,12 +135,6 @@ int App::run()
             if (event.type == SDL_EVENT_DROP_TEXT && event.drop.data) openSource(event.drop.data); // e.g. a dragged URL
         }
 
-        // Don't spin while minimized.
-        if (SDL_GetWindowFlags(window_) & SDL_WINDOW_MINIMIZED) {
-            SDL_Delay(10);
-            continue;
-        }
-
         {
             std::optional<std::string> chosen;
             {
@@ -130,7 +143,13 @@ int App::run()
             }
             if (chosen) openFile(*chosen);
         }
-        pollSession();
+        pollSession(); // also while minimized: alarm and clip histories keep up, the video keeps decoding
+
+        // Don't draw while minimized.
+        if (SDL_GetWindowFlags(window_) & SDL_WINDOW_MINIMIZED) {
+            SDL_Delay(10);
+            continue;
+        }
 
         ImGui_ImplSDLRenderer3_NewFrame();
         ImGui_ImplSDL3_NewFrame();
@@ -257,9 +276,37 @@ void App::resetHistories()
     inputError_.clear();
 }
 
+void App::playClip(const std::filesystem::path& path)
+{
+    session_.stop();
+    sourceType_ = SourceType::File;
+    realtime_ = true;            // watch it at its own speed
+    suppressCaptureOnce_ = true; // its alarms are the ones it was captured for
+    std::snprintf(pathBuf_, sizeof(pathBuf_), "%s", utf8(path).c_str());
+    startAnalysis();
+}
+
 void App::startAnalysis()
 {
     std::string error;
+    // Error capture applies to the analysis about to start.
+    if (captureEnabled_ && !suppressCaptureOnce_) {
+        core::CaptureOptions options;
+        options.directory = pathFromUtf8(captureDir_);
+        session_.setCapture(options);
+    } else {
+        session_.setCapture(std::nullopt);
+    }
+    suppressCaptureOnce_ = false;
+    // The video starts over with the new input (stop the old input first: its
+    // thread could otherwise restart the decoder).
+    session_.stop();
+    video_.stop();
+    videoActive_.reset();
+    videoPid_.reset();
+    videoAuto_ = true;
+    havePicture_ = false;
+    videoDrained_ = false;
     if (sourceType_ == SourceType::File) {
         std::string path = pathBuf_;
         // Tolerate a pasted path in quotes and surrounding whitespace.
@@ -305,6 +352,13 @@ void App::pollSession()
         snap_ = session_.snapshot();
         lastSnapshot_ = now;
     }
+    updateVideo();
+
+    std::vector<core::CaptureClip> clips;
+    session_.drainClips(clips);
+    for (auto& clip : clips) clips_.push_back(std::move(clip));
+    if (clips_.size() > 1000)
+        clips_.erase(clips_.begin(), clips_.begin() + static_cast<std::ptrdiff_t>(clips_.size() - 1000));
 
     session_.drainAlarms(alarmHistory_);
     if (alarmHistory_.size() > kMaxAlarmHistory)
@@ -330,6 +384,74 @@ void App::pollSession()
         sampleTotal_.erase(sampleTotal_.begin(), sampleTotal_.begin() + drop);
         for (auto& [pid, series] : samplePids_) series.erase(series.begin(), series.begin() + drop);
     }
+}
+
+// Picks the PID to decode from the PMTs and uploads new pictures to the texture.
+void App::updateVideo()
+{
+    std::optional<VideoChoice> choice;
+    for (const auto& [num, prog] : snap_.programs) {
+        if (!prog.pmt) continue;
+        for (const auto& es : prog.pmt->streams) {
+            if (video::codecForStreamType(es.streamType) == video::Codec::None) continue;
+            if (!videoPid_ || *videoPid_ == es.pid) {
+                choice = VideoChoice{es.pid, es.streamType};
+                break;
+            }
+        }
+        if (choice) break;
+    }
+    videoAuto_ = !videoPid_;
+    if (choice) {
+        // In Auto the packet tap has usually started it already; (re)start only for
+        // a different PID or stream type (a manual choice, or a new PMT).
+        const bool sameType = !videoActive_ || videoActive_->pid != choice->pid ||
+                              videoActive_->streamType == choice->streamType;
+        if (video_.pid() != choice->pid || !sameType) {
+            video_.start(choice->pid, choice->streamType);
+            havePicture_ = false;
+        }
+    } else if (videoPid_ && video_.pid()) { // the chosen PID isn't in the PMTs
+        video_.stop();
+        havePicture_ = false;
+    }
+    videoActive_ = choice;
+    // A file that finished: decode what is still in the pipeline.
+    if (snap_.state == app::SessionState::Finished && videoActive_ && !videoDrained_) {
+        video_.endOfStream();
+        videoDrained_ = true;
+    }
+
+    if (!video_.takePicture(picture_)) return;
+    havePicture_ = true;
+    const SDL_Colorspace space =
+        picture_.bt709 ? (picture_.fullRange ? SDL_COLORSPACE_BT709_FULL : SDL_COLORSPACE_BT709_LIMITED)
+                       : (picture_.fullRange ? SDL_COLORSPACE_BT601_FULL : SDL_COLORSPACE_BT601_LIMITED);
+    if (!videoTexture_ || videoTexWidth_ != picture_.width || videoTexHeight_ != picture_.height ||
+        videoTexColorspace_ != static_cast<int>(space)) {
+        if (videoTexture_) SDL_DestroyTexture(videoTexture_);
+        const SDL_PropertiesID props = SDL_CreateProperties();
+        SDL_SetNumberProperty(props, SDL_PROP_TEXTURE_CREATE_FORMAT_NUMBER, SDL_PIXELFORMAT_IYUV);
+        SDL_SetNumberProperty(props, SDL_PROP_TEXTURE_CREATE_ACCESS_NUMBER, SDL_TEXTUREACCESS_STREAMING);
+        SDL_SetNumberProperty(props, SDL_PROP_TEXTURE_CREATE_WIDTH_NUMBER, picture_.width);
+        SDL_SetNumberProperty(props, SDL_PROP_TEXTURE_CREATE_HEIGHT_NUMBER, picture_.height);
+        SDL_SetNumberProperty(props, SDL_PROP_TEXTURE_CREATE_COLORSPACE_NUMBER, space);
+        videoTexture_ = SDL_CreateTextureWithProperties(renderer_, props);
+        SDL_DestroyProperties(props);
+        if (!videoTexture_) {
+            uiLog()->error("Cannot create a {}x{} video texture: {}", picture_.width, picture_.height, SDL_GetError());
+            havePicture_ = false;
+            videoTexWidth_ = videoTexHeight_ = 0;
+            return;
+        }
+        videoTexWidth_ = picture_.width;
+        videoTexHeight_ = picture_.height;
+        videoTexColorspace_ = static_cast<int>(space);
+        uiLog()->debug("Video texture {}x{} ({})", picture_.width, picture_.height, picture_.bt709 ? "BT.709" : "BT.601");
+    }
+    const int chromaPitch = (picture_.width + 1) / 2;
+    SDL_UpdateYUVTexture(videoTexture_, nullptr, picture_.y.data(), picture_.width, picture_.u.data(), chromaPitch,
+                         picture_.v.data(), chromaPitch);
 }
 
 void App::showOpenDialog()
@@ -371,16 +493,18 @@ void App::drawFrame()
     drawAlarmsPanel();
     drawBitratePanel();
     drawLogPanel();
+    drawVideoPanel();
+    drawCapturesPanel();
 
     if (showImGuiDemo_) ImGui::ShowDemoWindow(&showImGuiDemo_);
     if (showImPlotDemo_) ImPlot::ShowDemoWindow(&showImPlotDemo_);
 }
 
 //  +---------+-----------------+----------------------+
-//  | Input   | TR 101 290      | PIDs                 |
+//  | Input   | TR 101 290/PIDs | Video                |
 //  |---------|                 |                      |
 //  |Overview +-----------------+----------------------+
-//  |         | Alarms          | Bitrate / Log        |
+//  |         | Alarms/Captures | Bitrate / Log        |
 //  +---------+-----------------+----------------------+
 void App::buildDefaultLayout(unsigned dockspaceId)
 {
@@ -393,13 +517,15 @@ void App::buildDefaultLayout(unsigned dockspaceId)
     const ImGuiID left = ImGui::DockBuilderSplitNode(root, ImGuiDir_Left, 0.24f, nullptr, &right);
     const ImGuiID leftTop = ImGui::DockBuilderSplitNode(left, ImGuiDir_Up, 0.42f, nullptr, &leftBottom);
     const ImGuiID top = ImGui::DockBuilderSplitNode(right, ImGuiDir_Up, 0.55f, nullptr, &bottom);
-    const ImGuiID topLeft = ImGui::DockBuilderSplitNode(top, ImGuiDir_Left, 0.40f, nullptr, &topRight);
+    const ImGuiID topLeft = ImGui::DockBuilderSplitNode(top, ImGuiDir_Left, 0.50f, nullptr, &topRight);
     const ImGuiID bottomLeft = ImGui::DockBuilderSplitNode(bottom, ImGuiDir_Left, 0.45f, nullptr, &bottomRight);
 
     ImGui::DockBuilderDockWindow("Input", leftTop);
     ImGui::DockBuilderDockWindow("Overview", leftBottom);
-    ImGui::DockBuilderDockWindow("TR 101 290", topLeft);
-    ImGui::DockBuilderDockWindow("PIDs", topRight);
+    ImGui::DockBuilderDockWindow("PIDs", topLeft);
+    ImGui::DockBuilderDockWindow("TR 101 290", topLeft); // docked last: the visible tab
+    ImGui::DockBuilderDockWindow("Video", topRight);
+    ImGui::DockBuilderDockWindow("Captures", bottomLeft);
     ImGui::DockBuilderDockWindow("Alarms", bottomLeft);
     ImGui::DockBuilderDockWindow("Log", bottomRight);
     ImGui::DockBuilderDockWindow("Bitrate", bottomRight);
@@ -424,6 +550,7 @@ void App::drawMenuBar()
             session_.stop();
         ImGui::Separator();
         if (ImGui::MenuItem("Open log folder")) openLogFolder();
+        if (ImGui::MenuItem("Open captures folder")) openFolder(pathFromUtf8(captureDir_));
         ImGui::Separator();
         if (ImGui::MenuItem("Exit", "Alt+F4")) running_ = false;
         ImGui::EndMenu();

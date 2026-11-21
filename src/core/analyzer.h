@@ -58,6 +58,10 @@ class Analyzer : private FramerListener {
 public:
     using ErrorCallback = std::function<void(const ErrorEvent&)>;
     using AlarmCallback = std::function<void(const AlarmEvent&)>;
+    // Every packet (first 188 bytes, so 204-byte packets lose their RS parity),
+    // with its PID and time, before it's checked: an error it causes is reported
+    // after the packet itself.
+    using PacketCallback = std::function<void(std::span<const std::uint8_t> packet, Pid pid, Time time)>;
 
     explicit Analyzer(AnalyzerOptions options = {});
 
@@ -72,6 +76,7 @@ public:
     // Called synchronously from feed(), on the feeding thread.
     void setErrorCallback(ErrorCallback cb) { onError_ = std::move(cb); }
     void setAlarmCallback(AlarmCallback cb) { onAlarm_ = std::move(cb); }
+    void setPacketCallback(PacketCallback cb) { onPacket_ = std::move(cb); }
 
     std::vector<ActiveAlarm> activeAlarms() const;
 
@@ -91,6 +96,8 @@ public:
     std::optional<std::uint16_t> transportStreamId() const { return tsid_; }
     std::optional<Pid> networkPid() const { return networkPid_; }
     const std::map<std::uint16_t, ProgramInfo>& programs() const { return programs_; }
+    // Changes whenever programs() does (a new PAT or PMT version).
+    std::uint64_t psiVersion() const { return psiVersion_; }
 
 private:
     struct PidState {
@@ -149,6 +156,7 @@ private:
     std::map<AlarmKey, AlarmState> alarms_; // active alarms only
     ErrorCallback onError_;
     AlarmCallback onAlarm_;
+    PacketCallback onPacket_;
 
     std::map<Pid, PidStats> pidStats_;
     std::map<Pid, PidState> pidState_;
@@ -162,6 +170,7 @@ private:
     std::optional<std::uint16_t> tsid_;
     std::optional<Pid> networkPid_;
     std::map<std::uint16_t, ProgramInfo> programs_;
+    std::uint64_t psiVersion_ = 0;
     struct PendingPat {
         std::uint8_t version = 0xFF;
         std::uint8_t lastSection = 0;

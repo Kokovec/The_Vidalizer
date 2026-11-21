@@ -28,6 +28,15 @@ inline std::filesystem::path pathFromUtf8(const std::string& s)
     return std::filesystem::path(std::u8string(reinterpret_cast<const char8_t*>(s.data()), s.size()));
 }
 
+inline std::string utf8(const std::filesystem::path& p)
+{
+    const auto s = p.u8string();
+    return {reinterpret_cast<const char*>(s.data()), s.size()};
+}
+
+// Opens a folder in Explorer, creating it first if needed (defined in app.cpp).
+void openFolder(const std::filesystem::path& dir);
+
 inline double seconds(core::Time t) { return std::chrono::duration<double>(t).count(); }
 
 // "01:23:45.678"

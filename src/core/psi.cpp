@@ -83,6 +83,16 @@ std::optional<Pmt> parsePmtSection(std::span<const std::uint8_t> s)
     return pmt;
 }
 
+bool isVideoStreamType(std::uint8_t t)
+{
+    switch (t) {
+    case 0x01: case 0x02: case 0x10: case 0x1B: case 0x1F: case 0x20: case 0x24: case 0x33: case 0x42: case 0xD1: case 0xEA:
+        return true;
+    default:
+        return false;
+    }
+}
+
 const char* streamTypeName(std::uint8_t t)
 {
     switch (t) {

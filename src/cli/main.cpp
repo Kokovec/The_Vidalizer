@@ -2,6 +2,7 @@
 #include "app/logging.h"
 #include "core/alarm_log.h"
 #include "core/analyzer.h"
+#include "core/capture.h"
 #include "core/describe.h"
 #include "core/file_input.h"
 #include "core/srt_input.h"
@@ -13,6 +14,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <format>
+#include <filesystem>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -43,6 +45,8 @@ void usage()
               "    --realtime        files: pace reading at the stream's PCR rate\n"
               "    --duration S      stop after S seconds (network inputs run until Ctrl+C otherwise)\n"
               "    --log FILE        append alarm raise/clear events to FILE as JSON lines\n"
+              "    --capture DIR     on each alarm raised, save 2 s before to 2 s after as a .ts clip in DIR\n"
+              "                      (from the last video key frame up to 8 s earlier, so the video plays)\n"
               "    --quiet           don't print alarms live while analyzing\n"
               "    --events N        after the report, list the first N individual errors (default 0)\n"
               "    --interfaces      list network interfaces and exit\n"
@@ -190,6 +194,7 @@ int main(int argc, char** argv)
     std::optional<double> duration;
     bool quiet = false;
     const char* logPath = nullptr;
+    const char* captureDir = nullptr;
     const char* path = nullptr;
     vid::logging::Options logOptions;
     logOptions.consoleLevel = spdlog::level::warn;
@@ -208,6 +213,8 @@ int main(int argc, char** argv)
             quiet = true;
         } else if (arg == "--log" && i + 1 < argc) {
             logPath = argv[++i];
+        } else if (arg == "--capture" && i + 1 < argc) {
+            captureDir = argv[++i];
         } else if (arg == "--events" && i + 1 < argc) {
             maxEvents = std::strtoul(argv[++i], nullptr, 10);
         } else if (arg == "--duration" && i + 1 < argc) {
@@ -263,9 +270,33 @@ int main(int argc, char** argv)
     AnalyzerOptions analyzerOptions;
     if (network) analyzerOptions.clock = ClockSource::Arrival;
     Analyzer analyzer(analyzerOptions);
+    std::optional<ErrorCapture> capture;
+    if (captureDir) {
+        CaptureOptions co;
+        co.directory = std::filesystem::path(captureDir);
+        capture.emplace(co);
+        capture->setClipCallback([&](const CaptureClip& clip) {
+            if (quiet) return;
+            const auto name = clip.path.filename().u8string();
+            std::printf("%10.3f s  CLIP  %s%s\n", seconds(clip.end),
+                        clip.error.empty() ? reinterpret_cast<const char*>(name.c_str()) : clip.error.c_str(),
+                        clip.alarms.size() > 1 ? std::format(" ({} alarms)", clip.alarms.size()).c_str() : "");
+            std::fflush(stdout);
+        });
+        capture->setVideoPidFilter([&](Pid pid) {
+            for (const auto& [num, prog] : analyzer.programs())
+                if (prog.pmt)
+                    for (const auto& es : prog.pmt->streams)
+                        if (es.pid == pid) return isVideoStreamType(es.streamType);
+            return false;
+        });
+        analyzer.setPacketCallback(
+            [&](std::span<const std::uint8_t> p, Pid pid, Time t) { capture->onPacket(p, pid, t); });
+    }
     analyzer.setAlarmCallback([&](const AlarmEvent& e) {
         if (!quiet) printAlarm(e);
         if (log.isOpen()) log.write(e);
+        if (capture) capture->onAlarm(e);
     });
 
     auto checkDuration = [&](Time now) {
@@ -291,6 +322,7 @@ int main(int argc, char** argv)
             },
             [&](Time now, const SrtStats& stats) {
                 analyzer.advance(now);
+                if (capture) capture->advance(now);
                 srtStats = stats;
                 checkDuration(now);
             },
@@ -309,6 +341,7 @@ int main(int argc, char** argv)
             },
             [&](Time now, const UdpStats& stats) {
                 analyzer.advance(now);
+                if (capture) capture->advance(now);
                 netStats = stats;
                 checkDuration(now);
             },
@@ -320,6 +353,7 @@ int main(int argc, char** argv)
         runFile(input, analyzer, runOptions, &g_stop);
     }
 
+    if (capture) capture->finish();
     if (!quiet) std::puts("");
     if (netStats) printNetwork(*netStats);
     if (srtStats) printSrt(*srtStats);

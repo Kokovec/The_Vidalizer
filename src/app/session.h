@@ -3,13 +3,16 @@
 // No UI code here.
 
 #include "core/analyzer.h"
+#include "core/capture.h"
 #include "core/file_input.h"
 #include "core/srt_input.h"
 #include "core/udp_input.h"
 
+#include <array>
 #include <atomic>
 #include <deque>
 #include <filesystem>
+#include <functional>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -46,6 +49,10 @@ struct Snapshot {
 
     std::optional<core::UdpStats> network; // set for UDP/RTP inputs
     std::optional<core::SrtStats> srt;     // set for SRT inputs
+
+    bool captureEnabled = false;
+    bool captureRecording = false; // a clip is being recorded now
+    std::size_t captureClips = 0;
 };
 
 // One bitrate sample, taken once per second of stream time.
@@ -57,6 +64,11 @@ struct BitrateSample {
 
 class Session {
 public:
+    // Every TS packet (188 bytes) with its PID, the PID's stream_type from the PMTs
+    // (0 if it isn't an elementary stream there) and its time, on the worker thread.
+    using PacketTap = std::function<void(std::span<const std::uint8_t> packet, core::Pid pid,
+                                         std::uint8_t streamType, core::Time time)>;
+
     Session() = default;
     ~Session();
     Session(const Session&) = delete;
@@ -76,19 +88,28 @@ public:
                   std::string* error = nullptr);
     void stop(); // requests a stop and waits for the worker
 
+    // Error capture for the next analysis started (nullopt = off).
+    void setCapture(std::optional<core::CaptureOptions> options);
+    // Takes effect immediately, also during an analysis. Keep it quick.
+    void setPacketTap(PacketTap tap);
+
     SessionState state() const { return state_.load(); }
     Snapshot snapshot() const;
 
     // Move out alarm transitions / bitrate samples produced since the last call.
     void drainAlarms(std::vector<core::AlarmEvent>& out);
     void drainBitrateSamples(std::vector<BitrateSample>& out);
+    void drainClips(std::vector<core::CaptureClip>& out);
 
 private:
     void prepare(std::string source, std::uint64_t sourceSize, const core::AnalyzerOptions& analyzerOptions);
     void runFile(std::unique_ptr<core::FileInput> input, core::FileRunOptions options);
     void runUdp(std::unique_ptr<core::UdpInput> input);
     void runSrt(std::unique_ptr<core::SrtInput> input);
+    void afterFeed();      // caller holds mutex_: capture timing, bitrate samples
     void sampleBitrates(); // caller holds mutex_
+    void finishCapture();
+    std::uint8_t streamTypeOf(core::Pid pid); // caller holds mutex_; from the current PMTs
 
     mutable std::mutex mutex_; // guards everything below except state_/stop_
     std::unique_ptr<core::Analyzer> analyzer_;
@@ -99,6 +120,12 @@ private:
     std::optional<core::SrtStats> srt_;
     std::deque<core::AlarmEvent> pendingAlarms_;
     std::deque<BitrateSample> pendingSamples_;
+    std::optional<core::CaptureOptions> captureOptions_;
+    std::unique_ptr<core::ErrorCapture> capture_;
+    std::deque<core::CaptureClip> pendingClips_;
+    PacketTap tap_;
+    std::array<std::uint8_t, 8192> streamTypes_{}; // per PID, rebuilt when the PSI changes
+    std::uint64_t streamTypesVersion_ = ~0ull;
     core::Time nextSample_{0};
 
     std::atomic<SessionState> state_{SessionState::Idle};

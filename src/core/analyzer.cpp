@@ -84,6 +84,8 @@ void Analyzer::onPacket(std::span<const std::uint8_t> raw)
         nextTimerCheck_ = now_;
     }
 
+    if (onPacket_) onPacket_(raw.first(kTsPacketSize), p.pid, now_);
+
     auto [statsIt, inserted] = pidStats_.try_emplace(p.pid);
     PidStats& stats = statsIt->second;
     if (inserted) {
@@ -235,6 +237,7 @@ void Analyzer::commitPat()
         }
     }
     programs_ = std::move(next);
+    ++psiVersion_;
 
     coreLog()->info("PAT v{}: TS id {}, {} program(s){}", *patVersion_, *tsid_, programs_.size(),
                     networkPid_ ? std::format(", network PID {:#06x}", *networkPid_) : std::string());
@@ -258,6 +261,7 @@ void Analyzer::handlePmt(Pid pid, std::span<const std::uint8_t> section)
     if (it == programs_.end() || it->second.pmtPid != pid) return;
     if (it->second.pmt && it->second.pmt->version == pmt->version) return;
     const Pmt& stored = *(it->second.pmt = std::move(*pmt));
+    ++psiVersion_;
     coreLog()->info("PMT v{} for program {} (PID {:#06x}): PCR PID {:#06x}, {} stream(s)", stored.version,
                     stored.programNumber, pid, stored.pcrPid, stored.streams.size());
     for (const auto& es : stored.streams)
