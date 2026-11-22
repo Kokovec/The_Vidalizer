@@ -212,7 +212,7 @@ void printReport(const Analyzer& a, std::size_t maxEvents, const std::string& ti
             std::puts(", accuracy not measured (variable bitrate)");
     }
 
-    for (int priority = 1; priority <= 3; ++priority) {
+    for (int priority = 1; priority <= kPesChecks; ++priority) {
         if (priority == 3 && a.options().priority3 == Priority3Mode::Off) {
             std::puts("\nTR 101 290 Priority 3: not checked (--p3 off)");
             continue;
@@ -225,12 +225,15 @@ void printReport(const Analyzer& a, std::size_t maxEvents, const std::string& ti
             std::printf("\nTR 101 290 Priority 3: not checked: %s (--p3 on checks it anyway)\n", why.c_str());
             continue;
         }
-        std::printf("\nTR 101 290 Priority %d%s\n", priority, priority == 3 ? " (DVB SI)" : "");
+        if (priority == kPesChecks)
+            std::puts("\nPES checks (not TR 101 290)");
+        else
+            std::printf("\nTR 101 290 Priority %d%s\n", priority, priority == 3 ? " (DVB SI)" : "");
         for (std::size_t i = 0; i < kIndicatorCount; ++i) {
             const auto ind = static_cast<Indicator>(i);
             if (info(ind).priority != priority) continue;
             const auto& st = a.indicator(ind);
-            std::printf("  %-4s %-34s %8llu  %s\n", info(ind).id, info(ind).name,
+            std::printf("  %-5s %-34s %8llu  %s\n", info(ind).id, info(ind).name,
                         static_cast<unsigned long long>(st.count), st.count ? "FAIL" : "ok");
         }
     }
@@ -239,7 +242,7 @@ void printReport(const Analyzer& a, std::size_t maxEvents, const std::string& ti
     if (!active.empty()) {
         std::printf("\nAlarms still active at end (%zu)\n", active.size());
         for (const auto& al : active) {
-            std::printf("  %-4s %-34s", info(al.indicator).id, info(al.indicator).name);
+            std::printf("  %-5s %-34s", info(al.indicator).id, info(al.indicator).name);
             if (al.pid) std::printf(" PID 0x%04X", *al.pid);
             std::printf("  since %.3f s, %llu errors  %s\n", seconds(al.raisedAt),
                         static_cast<unsigned long long>(al.errors), al.detail.c_str());

@@ -41,6 +41,7 @@ App::~App()
 {
     session_.setPacketTap({});
     session_.stop();
+    if (audioStream_) SDL_DestroyAudioStream(audioStream_);
     if (videoTexture_) SDL_DestroyTexture(videoTexture_);
     if (imguiReady_) {
         ImGui_ImplSDLRenderer3_Shutdown();
@@ -138,6 +139,7 @@ bool App::init()
             if (wanted < 0 || wanted == pid) video_.start(pid, streamType);
         }
         video_.pushPacket(packet, pid);
+        audio_.pushPacket(packet, pid);
     });
     return true;
 }
@@ -429,6 +431,13 @@ void App::startAnalysis()
     video_.stop();
     videoActive_.reset();
     if (!sameSource) videoPid_.reset();
+    // Audio likewise; it plays only when the input comes in real time.
+    audio_.stop();
+    resetAudioOut();
+    audioActive_.reset();
+    audioError_.clear();
+    if (!sameSource) audioPid_.reset();
+    audioAllowed_ = sourceType_ != SourceType::File || realtime_;
     videoWanted_ = videoPid_ ? static_cast<int>(*videoPid_) : -1;
     havePicture_ = false;
     videoDrained_ = false;
@@ -499,6 +508,7 @@ void App::pollSession()
         snap_ = session_.snapshot();
         lastSnapshot_ = now;
     }
+    updateAudio(); // first: the video is shown by the audio clock
     updateVideo();
 
     std::vector<core::CaptureClip> clips;
@@ -593,7 +603,7 @@ void App::updateVideo()
         videoDrained_ = true;
     }
 
-    if (!video_.takePicture(picture_)) return;
+    if (!video_.takePicture(picture_, audioClock())) return;
     havePicture_ = true;
     const SDL_Colorspace space =
         picture_.bt709 ? (picture_.fullRange ? SDL_COLORSPACE_BT709_FULL : SDL_COLORSPACE_BT709_LIMITED)
@@ -623,6 +633,154 @@ void App::updateVideo()
     const int chromaPitch = (picture_.width + 1) / 2;
     SDL_UpdateYUVTexture(videoTexture_, nullptr, picture_.y.data(), picture_.width, picture_.u.data(), chromaPitch,
                          picture_.v.data(), chromaPitch);
+}
+
+// Picks the audio PID (the chosen one, or in Auto the first audio stream we can
+// decode in the video's program) and moves decoded audio to the playback device.
+void App::updateAudio()
+{
+    std::optional<AudioChoice> choice;
+    const bool analysing = snap_.state == app::SessionState::Running || snap_.state == app::SessionState::Finished;
+    if (audioAllowed_ && !audioOff_ && analysing) {
+        // The video's program, else the first one.
+        std::optional<std::uint16_t> program;
+        const auto videoPid = video_.pid();
+        for (const auto& [num, prog] : snap_.programs) {
+            if (!prog.pmt) continue;
+            if (!program) program = num;
+            if (videoPid && std::any_of(prog.pmt->streams.begin(), prog.pmt->streams.end(),
+                                        [&](const core::ElementaryStream& es) { return es.pid == *videoPid; })) {
+                program = num;
+                break;
+            }
+        }
+        std::optional<AudioChoice> firstAny;
+        for (const auto& [num, prog] : snap_.programs) {
+            if (!prog.pmt) continue;
+            for (const auto& es : prog.pmt->streams) {
+                const core::AudioCoding coding = core::audioCoding(es);
+                if (coding == core::AudioCoding::None) continue;
+                if (audioPid_) {
+                    if (es.pid == *audioPid_ && !choice) choice = AudioChoice{es.pid, coding};
+                } else if (program && num == *program) {
+                    if (!firstAny) firstAny = AudioChoice{es.pid, coding};
+                    if (!choice && video::AudioDecoder::canDecode(coding)) choice = AudioChoice{es.pid, coding};
+                }
+            }
+        }
+        if (!choice) choice = firstAny; // none we can decode: say so
+    }
+    const bool decodable = choice && video::AudioDecoder::canDecode(choice->coding);
+    if (decodable) {
+        if (audio_.pid() != choice->pid) {
+            audio_.start(choice->pid, choice->coding);
+            resetAudioOut();
+        }
+    } else if (audio_.pid()) {
+        audio_.stop();
+        resetAudioOut();
+    }
+    audioActive_ = choice;
+
+    audioChunks_.clear();
+    audio_.takeChunks(audioChunks_);
+    constexpr std::int64_t kPtsMask = (std::int64_t{1} << 33) - 1;
+    for (const auto& chunk : audioChunks_) {
+        if (!audioStream_ || chunk.sampleRate != audioRate_ || chunk.channels != audioChannels_)
+            if (!openAudioOut(chunk.sampleRate, chunk.channels)) break;
+        SDL_PutAudioStreamData(audioStream_, chunk.samples.data(),
+                               static_cast<int>(chunk.samples.size() * sizeof(float)));
+        if (chunk.pts)
+            audioEndPts_ = (*chunk.pts + chunk.duration()) & kPtsMask;
+        else if (audioEndPts_)
+            audioEndPts_ = (*audioEndPts_ + chunk.duration()) & kPtsMask;
+    }
+    if (!audioStream_) return;
+    const double queued = audioQueuedSeconds();
+    if (queued > kAudioMaxQueue) {
+        // Far more than it can catch up on (a burst, or pacing that ran ahead): drop
+        // the backlog rather than fall behind the pictures.
+        uiLog()->debug("Audio: {:.2f} s queued; dropping the backlog", queued);
+        SDL_ClearAudioStream(audioStream_);
+    }
+    if (!audioPlaying_ && audioQueuedSeconds() >= kAudioPrebuffer) {
+        SDL_ResumeAudioStreamDevice(audioStream_);
+        audioPlaying_ = true;
+        audioQueueAverage_ = audioQueuedSeconds();
+    } else if (audioPlaying_ && audioQueuedSeconds() <= 0.0) {
+        SDL_PauseAudioStreamDevice(audioStream_); // ran dry: buffer again before playing on
+        audioPlaying_ = false;
+    }
+    // The input's clock and the sound card's never quite agree (ffmpeg -re ran 4% fast):
+    // play up to 5% faster or slower to keep about kAudioTarget queued. Averaged over
+    // about a second, as audio arrives in bursts.
+    if (audioPlaying_) {
+        audioQueueAverage_ += (audioQueuedSeconds() - audioQueueAverage_) * 0.02;
+        const double ratio = std::clamp(1.0 + (audioQueueAverage_ - kAudioTarget) * 0.2, 0.95, 1.05);
+        SDL_SetAudioStreamFrequencyRatio(audioStream_, static_cast<float>(ratio));
+    }
+    SDL_SetAudioStreamGain(audioStream_, audioMuted_ ? 0.0f : audioVolume_); // muted still keeps the clock
+}
+
+bool App::openAudioOut(int sampleRate, int channels)
+{
+    const SDL_AudioSpec spec{SDL_AUDIO_F32, channels, sampleRate};
+    if (audioStream_) {
+        // A new format: what was queued in the old one is dropped.
+        SDL_ClearAudioStream(audioStream_);
+        if (!SDL_SetAudioStreamFormat(audioStream_, &spec, nullptr)) {
+            uiLog()->error("Audio: cannot change the format to {} Hz, {} channels: {}", sampleRate, channels, SDL_GetError());
+            return false;
+        }
+    } else {
+        if (!audioError_.empty()) return false; // failed already in this analysis
+        if (!SDL_WasInit(SDL_INIT_AUDIO) && !SDL_InitSubSystem(SDL_INIT_AUDIO)) {
+            audioError_ = SDL_GetError();
+            uiLog()->error("Audio: cannot start SDL audio: {}", audioError_);
+            return false;
+        }
+        audioStream_ = SDL_OpenAudioDeviceStream(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, &spec, nullptr, nullptr);
+        if (!audioStream_) {
+            audioError_ = SDL_GetError();
+            uiLog()->error("Audio: cannot open the playback device: {}", audioError_);
+            return false;
+        }
+        const char* name = SDL_GetAudioDeviceName(SDL_GetAudioStreamDevice(audioStream_));
+        uiLog()->info("Audio: playing on \"{}\" (driver {})", name ? name : "default device",
+                      SDL_GetCurrentAudioDriver() ? SDL_GetCurrentAudioDriver() : "?");
+    }
+    audioRate_ = sampleRate;
+    audioChannels_ = channels;
+    SDL_PauseAudioStreamDevice(audioStream_);
+    audioPlaying_ = false;
+    audioEndPts_.reset();
+    return true;
+}
+
+void App::resetAudioOut()
+{
+    audioChunks_.clear();
+    audioEndPts_.reset();
+    audioPlaying_ = false;
+    if (!audioStream_) return;
+    SDL_ClearAudioStream(audioStream_);
+    SDL_PauseAudioStreamDevice(audioStream_);
+    SDL_SetAudioStreamFrequencyRatio(audioStream_, 1.0f);
+}
+
+double App::audioQueuedSeconds() const
+{
+    if (!audioStream_ || audioRate_ <= 0 || audioChannels_ <= 0) return 0.0;
+    const int bytes = SDL_GetAudioStreamQueued(audioStream_);
+    return bytes > 0 ? bytes / (4.0 * audioChannels_ * audioRate_) : 0.0;
+}
+
+std::optional<std::int64_t> App::audioClock() const
+{
+    if (!audioStream_ || !audioPlaying_ || !audioEndPts_) return std::nullopt;
+    constexpr std::int64_t kPtsMask = (std::int64_t{1} << 33) - 1;
+    const auto queuedTicks = static_cast<std::int64_t>(audioQueuedSeconds() * 90'000.0);
+    return (*audioEndPts_ - queuedTicks) & kPtsMask;
 }
 
 void App::showOpenDialog()

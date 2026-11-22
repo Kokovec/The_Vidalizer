@@ -93,7 +93,7 @@ target_include_directories(imgui SYSTEM PUBLIC
 )
 target_link_libraries(imgui PUBLIC SDL3::SDL3-static)
 
-# Minimal static FFmpeg (decoders for the video window), built with its own
+# Minimal static FFmpeg (video and audio decoders for the video window), built with its own
 # configure script through MSYS2's bash. Always optimised, whatever the build type.
 include(ExternalProject)
 set(VID_MSYS_BASH "C:/msys64/usr/bin/bash.exe" CACHE FILEPATH "MSYS2 bash, used to build FFmpeg")
@@ -114,6 +114,8 @@ ExternalProject_Add(ffmpeg_ext
                     ${VID_FFMPEG_PREFIX}/lib/libswscale.a
                     ${VID_FFMPEG_PREFIX}/lib/libavutil.a
 )
+# Rebuild (and reconfigure, if its options changed) when the script changes.
+ExternalProject_Add_StepDependencies(ffmpeg_ext build ${CMAKE_SOURCE_DIR}/cmake/build_ffmpeg.sh)
 file(MAKE_DIRECTORY ${VID_FFMPEG_PREFIX}/include)
 add_library(vid_ffmpeg INTERFACE)
 add_dependencies(vid_ffmpeg ffmpeg_ext)
@@ -183,6 +185,8 @@ vid_warnings(vidalizer_core)
 # Video decoding for the video window (FFmpeg; no UI code)
 # ---------------------------------------------------------------------------
 add_library(vidalizer_video STATIC
+  src/video/audio_decoder.cpp
+  src/video/ffmpeg_common.cpp
   src/video/video_decoder.cpp
 )
 target_include_directories(vidalizer_video PUBLIC src)
@@ -249,6 +253,7 @@ if(VIDALIZER_BUILD_TESTS)
     tests/test_logging.cpp
     tests/test_main.cpp
     tests/test_parsing.cpp
+    tests/test_pes.cpp
     tests/test_priority2.cpp
     tests/test_priority3.cpp
     tests/test_session.cpp
@@ -257,6 +262,7 @@ if(VIDALIZER_BUILD_TESTS)
     tests/test_timebase.cpp
     tests/test_tr101290.cpp
     tests/test_udp.cpp
+    tests/test_audio.cpp
     tests/test_video.cpp
   )
   vid_warnings(vidalizer_tests)

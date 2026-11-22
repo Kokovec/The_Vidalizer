@@ -1,10 +1,10 @@
 #include "video/video_decoder.h"
 
 #include "core/log.h"
+#include "video/ffmpeg_common.h"
 
 extern "C" {
 #include <libavcodec/avcodec.h>
-#include <libavutil/log.h>
 #include <libavutil/pixdesc.h>
 #include <libswscale/swscale.h>
 }
@@ -19,40 +19,13 @@ extern "C" {
 namespace vid::video {
 
 using core::coreLog;
+using detail::errorText;
+using detail::initFfmpeg;
+using detail::readTimestamp;
 
 namespace {
 
 constexpr std::size_t kTs = core::kTsPacketSize;
-
-// FFmpeg's log goes to the core logger at debug level. Broken streams make the
-// decoders very chatty, so at most 10 lines per second get through.
-void ffmpegLog(void* avcl, int level, const char* fmt, va_list vl)
-{
-    if (level > AV_LOG_WARNING) return;
-    using Clock = std::chrono::steady_clock;
-    static std::atomic<std::int64_t> windowStart{0};
-    static std::atomic<int> count{0};
-    const std::int64_t nowS =
-        std::chrono::duration_cast<std::chrono::seconds>(Clock::now().time_since_epoch()).count();
-    if (windowStart.exchange(nowS) != nowS) count = 0;
-    if (++count > 10) return;
-
-    char line[512];
-    int prefix = 1;
-    av_log_format_line2(avcl, level, fmt, vl, line, sizeof(line), &prefix);
-    std::string_view text(line);
-    while (!text.empty() && (text.back() == '\n' || text.back() == '\r')) text.remove_suffix(1);
-    coreLog()->debug("ffmpeg: {}", text);
-}
-
-void initFfmpeg()
-{
-    static std::once_flag once;
-    std::call_once(once, [] {
-        av_log_set_level(AV_LOG_WARNING);
-        av_log_set_callback(&ffmpegLog);
-    });
-}
 
 AVCodecID codecId(Codec c)
 {
@@ -66,17 +39,15 @@ AVCodecID codecId(Codec c)
     return AV_CODEC_ID_NONE;
 }
 
-std::string errorText(int err)
-{
-    char buf[AV_ERROR_MAX_STRING_SIZE] = {};
-    av_strerror(err, buf, sizeof(buf));
-    return buf;
-}
+std::size_t pictureBytes(const Picture& p) { return p.y.size() + p.u.size() + p.v.size(); }
 
-std::int64_t readTimestamp(const std::uint8_t* p)
+constexpr std::int64_t kPtsMask = (std::int64_t{1} << 33) - 1;
+// a - b for 33-bit timestamps, across the wrap.
+std::int64_t ptsDiff(std::int64_t a, std::int64_t b)
 {
-    return (std::int64_t{(p[0] >> 1) & 0x07} << 30) | (std::int64_t{p[1]} << 22) | (std::int64_t{p[2] >> 1} << 15) |
-           (std::int64_t{p[3]} << 7) | (p[4] >> 1);
+    std::int64_t d = (a - b) & kPtsMask;
+    if (d > (kPtsMask >> 1)) d -= kPtsMask + 1;
+    return d;
 }
 
 void copyPlane(std::vector<std::uint8_t>& dst, const std::uint8_t* src, int srcPitch, int width, int height)
@@ -128,13 +99,15 @@ struct VideoDecoder::Codecs {
 
     std::vector<std::uint8_t> pes; // PES being assembled
     bool inPes = false;            // a PES start has been seen
-    Picture work;                  // filled here, then swapped with front_
+    Picture work;                  // filled here, then queued in ready_
 
     // Counters (copied to stats_ with each picture).
     DecoderStats stats;
     std::chrono::steady_clock::time_point fpsStart{};
     std::uint64_t fpsFrames = 0;
     bool loggedFormat = false;
+    std::optional<std::int64_t> lastPts; // of the last picture, for pictures without one
+    std::int64_t frameTicks = 3600;      // 90 kHz per picture, for extrapolating
 
     void close()
     {
@@ -231,12 +204,46 @@ void VideoDecoder::endOfStream()
     wake_.notify_one();
 }
 
-bool VideoDecoder::takePicture(Picture& out)
+void VideoDecoder::recycle(Picture&& p)
 {
+    if (spare_.size() < 4) spare_.push_back(std::move(p));
+}
+
+void VideoDecoder::clearReady()
+{
+    while (!ready_.empty()) {
+        recycle(std::move(ready_.front()));
+        ready_.pop_front();
+    }
+    readyBytes_ = 0;
+}
+
+bool VideoDecoder::takePicture(Picture& out, std::optional<std::int64_t> clock)
+{
+    constexpr std::int64_t kJump = 5 * 90'000; // further than this from the clock: a jump, show it
     std::lock_guard lock(pictureMutex_);
-    if (!fresh_) return false;
-    std::swap(out, front_);
-    fresh_ = false;
+    if (ready_.empty()) return false;
+    std::size_t pick = ready_.size() - 1; // without a clock: the newest
+    if (clock) {
+        pick = ready_.size(); // none due yet
+        for (std::size_t i = 0; i < ready_.size(); ++i) {
+            const auto& pts = ready_[i].pts;
+            const std::int64_t ahead = pts ? ptsDiff(*pts, *clock) : 0;
+            if (ahead > 0 && ahead < kJump) break; // not yet (pictures are in display order)
+            pick = i;
+        }
+        if (pick == ready_.size()) return false;
+    }
+    stats_.skipped += pick;
+    for (std::size_t i = 0; i < pick; ++i) {
+        readyBytes_ -= pictureBytes(ready_.front());
+        recycle(std::move(ready_.front()));
+        ready_.pop_front();
+    }
+    readyBytes_ -= pictureBytes(ready_.front());
+    recycle(std::move(out));
+    out = std::move(ready_.front());
+    ready_.pop_front();
     return true;
 }
 
@@ -276,8 +283,7 @@ void VideoDecoder::threadMain()
             c.close();
             std::lock_guard lock(pictureMutex_);
             stats_ = {};
-            front_ = {};
-            fresh_ = false;
+            clearReady();
             continue;
         }
         if (request) configure(c, request->pid, request->codec);
@@ -302,11 +308,11 @@ void VideoDecoder::configure(Codecs& c, core::Pid pid, Codec codec)
     c.loggedFormat = false;
     c.fpsStart = std::chrono::steady_clock::now();
     c.fpsFrames = 0;
+    c.lastPts.reset();
     {
         std::lock_guard lock(pictureMutex_);
         stats_ = c.stats;
-        front_ = {};
-        fresh_ = false;
+        clearReady();
     }
 
     const AVCodec* decoder = avcodec_find_decoder(codecId(codec));
@@ -468,7 +474,17 @@ void VideoDecoder::receiveFrames(Codecs& c)
         pic.interlaced = (f->flags & AV_FRAME_FLAG_INTERLACED) != 0;
         pic.keyFrame = (f->flags & AV_FRAME_FLAG_KEY) != 0;
         pic.corrupt = (f->flags & AV_FRAME_FLAG_CORRUPT) != 0 || f->decode_error_flags != 0;
-        pic.pts = f->pts == AV_NOPTS_VALUE ? std::nullopt : std::optional<std::int64_t>(f->pts);
+        // A picture without a PTS (a PES with several frames) follows the previous one.
+        const std::int64_t pts = f->pts != AV_NOPTS_VALUE ? f->pts : f->best_effort_timestamp;
+        if (c.ctx->framerate.num > 0 && c.ctx->framerate.den > 0)
+            c.frameTicks = std::clamp<std::int64_t>(90'000LL * c.ctx->framerate.den / c.ctx->framerate.num, 900, 9000);
+        if (pts != AV_NOPTS_VALUE)
+            pic.pts = pts & kPtsMask;
+        else if (c.lastPts)
+            pic.pts = (*c.lastPts + c.frameTicks) & kPtsMask;
+        else
+            pic.pts.reset();
+        c.lastPts = pic.pts;
         const int cw = (f->width + 1) / 2;
         const int ch = (f->height + 1) / 2;
 
@@ -528,9 +544,21 @@ void VideoDecoder::receiveFrames(Codecs& c)
 
         {
             std::lock_guard lock(pictureMutex_);
-            std::swap(front_, c.work);
-            fresh_ = true;
+            s.skipped = stats_.skipped; // counted by takePicture() too
+            readyBytes_ += pictureBytes(c.work);
+            ready_.push_back(std::move(c.work));
+            while (ready_.size() > 1 && (readyBytes_ > kMaxReadyBytes || ready_.size() > kMaxReadyPictures)) {
+                readyBytes_ -= pictureBytes(ready_.front());
+                recycle(std::move(ready_.front()));
+                ready_.pop_front();
+                ++s.skipped;
+            }
             stats_ = s;
+            c.work = {};
+            if (!spare_.empty()) {
+                c.work = std::move(spare_.back());
+                spare_.pop_back();
+            }
         }
         av_frame_unref(f);
     }

@@ -99,6 +99,18 @@ const char* indicatorRule(Indicator i)
     case Indicator::TdtError:
         return "No TDT (0x70) for more than 30 s, a table_id other than 0x70/0x72/0x73 on\n"
                "PID 0x0014, or a section again within 25 ms.";
+    case Indicator::PesLengthError:
+        return "A PES whose PES_packet_length (when not 0) doesn't match the bytes up to the next\n"
+               "PES start on that PID. PES that lost packets (CC error, sync loss) aren't judged.\n"
+               "Not part of TR 101 290.";
+    case Indicator::PesStartError:
+        return "A packet with payload_unit_start_indicator set whose payload doesn't begin with\n"
+               "the PES start code 00 00 01, on a PID the PMT lists as carrying PES.\n"
+               "Not part of TR 101 290.";
+    case Indicator::PtsDtsError:
+        return "PTS_DTS_flags '01' (forbidden), a DTS later than its PTS, or on a video or audio\n"
+               "PID a decode time (DTS, else PTS) earlier than the previous PES's without the\n"
+               "discontinuity_indicator. Not part of TR 101 290.";
     case Indicator::Count: break;
     }
     return "";
@@ -613,9 +625,9 @@ void App::drawTr101290Panel()
     const bool anyPcr =
         std::any_of(snap_.pids.begin(), snap_.pids.end(), [](const auto& kv) { return kv.second.pcrCount > 0; });
     const ImGuiTableFlags flags = ImGuiTableFlags_RowBg | ImGuiTableFlags_BordersInnerH | ImGuiTableFlags_SizingFixedFit;
-    for (int priority = 1; priority <= 3; ++priority) {
-        static const char* kTitles[] = {"", "Priority 1", "Priority 2", "Priority 3 (DVB SI)"};
-        static const char* kIds[] = {"", "p1", "p2", "p3"};
+    for (int priority = 1; priority <= core::kPesChecks; ++priority) {
+        static const char* kTitles[] = {"", "Priority 1", "Priority 2", "Priority 3 (DVB SI)", "PES checks (not TR 101 290)"};
+        static const char* kIds[] = {"", "p1", "p2", "p3", "pes"};
         ImGui::SeparatorText(kTitles[priority]);
         if (priority == 3) {
             static const char* kModes[] = {"Auto (DVB streams only)", "On", "Off"};
@@ -1092,6 +1104,82 @@ void App::drawVideoPanel()
             ImGui::SetItemTooltip("The decoder fell behind and skipped ahead (the input is faster than real time).");
         }
     }
+    // Audio: which PID, mute and volume.
+    {
+        struct AudioOption {
+            Pid pid;
+            core::AudioCoding coding;
+            std::uint16_t program;
+        };
+        std::vector<AudioOption> audioOptions;
+        for (const auto& [num, prog] : snap_.programs)
+            if (prog.pmt)
+                for (const auto& es : prog.pmt->streams)
+                    if (const auto coding = core::audioCoding(es); coding != core::AudioCoding::None)
+                        audioOptions.push_back({es.pid, coding, num});
+        std::string currentAudio = audioOff_ ? "Off" : audioPid_ ? std::format("0x{:04X}", *audioPid_) : "Auto";
+        if (!audioOff_ && !audioPid_ && audioActive_) currentAudio = std::format("Auto: 0x{:04X}", audioActive_->pid);
+        ImGui::SetNextItemWidth(ImGui::CalcTextSize("Auto: 0x0000 (more)").x + ImGui::GetFrameHeight() * 2);
+        if (ImGui::BeginCombo("##apid", currentAudio.c_str())) {
+            if (ImGui::Selectable("Auto (first audio stream of the video's program)", !audioOff_ && !audioPid_)) {
+                audioOff_ = false;
+                audioPid_.reset();
+            }
+            if (ImGui::Selectable("Off", audioOff_)) audioOff_ = true;
+            for (const auto& o : audioOptions) {
+                std::string label = std::format("0x{:04X}  {}  ({})", o.pid, core::audioCodingName(o.coding),
+                                                core::programLabel(o.program, &snap_.services));
+                if (!video::AudioDecoder::canDecode(o.coding)) label += "  (not supported)";
+                if (ImGui::Selectable(label.c_str(), !audioOff_ && audioPid_ == o.pid)) {
+                    audioOff_ = false;
+                    audioPid_ = o.pid;
+                }
+            }
+            ImGui::EndCombo();
+        }
+        ImGui::SetItemTooltip("The audio PID to play. Auto picks the first audio stream of the video's program.\n"
+                              "Audio plays only when the input comes in real time (Real-time pacing, or a\n"
+                              "network input); the pictures are then shown in step with it, by their PTS.");
+        ImGui::SameLine();
+        ImGui::Checkbox("Mute", &audioMuted_);
+        ImGui::SameLine();
+        int volume = static_cast<int>(audioVolume_ * 100.0f + 0.5f);
+        ImGui::SetNextItemWidth(ImGui::GetFontSize() * 6);
+        if (ImGui::SliderInt("##volume", &volume, 0, 100, "%d%%")) audioVolume_ = static_cast<float>(volume) / 100.0f;
+        ImGui::SameLine();
+        const video::AudioStats as = audio_.stats();
+        if (snap_.state == app::SessionState::Idle || audioOff_) {
+            // nothing to say
+        } else if (!audioAllowed_) {
+            ImGui::TextDisabled("Audio plays with Real-time pacing or a network input.");
+        } else if (!audioError_.empty()) {
+            ImGui::TextColored(kAmber, "No audio device: %s", audioError_.c_str());
+        } else if (audioActive_ && !video::AudioDecoder::canDecode(audioActive_->coding)) {
+            ImGui::TextDisabled("%s audio isn't supported (MPEG audio, AAC, AC-3 and E-AC-3 are).",
+                                core::audioCodingName(audioActive_->coding));
+        } else if (audioActive_ && as.sampleRate > 0) {
+            ImGui::Text("%s  %.1f kHz  %s%s%s", core::audioCodingName(as.coding), as.sampleRate / 1000.0,
+                        as.layout.c_str(), as.profile.empty() ? "" : "  ", as.profile.c_str());
+            if (as.decodeErrors) {
+                ImGui::SameLine();
+                ImGui::TextColored(kRed, "%llu decode errors", static_cast<unsigned long long>(as.decodeErrors));
+                ImGui::SetItemTooltip("%s", as.lastError.c_str());
+            }
+            ImGui::SameLine();
+            if (audioClock())
+                ImGui::TextDisabled("in sync");
+            else
+                ImGui::TextDisabled("buffering...");
+            ImGui::SetItemTooltip("In sync: pictures are shown when the audio being heard reaches their PTS.\n"
+                                  "Buffering: filling %.0f ms of audio first; pictures are shown as decoded.",
+                                  kAudioPrebuffer * 1000.0);
+        } else if (audioActive_) {
+            ImGui::TextDisabled("%s", !as.lastError.empty() ? as.lastError.c_str() : "Waiting for audio...");
+        } else if (!snap_.programs.empty()) {
+            ImGui::TextDisabled("No audio stream in this program.");
+        }
+    }
+
     const bool fastFile = snap_.state == app::SessionState::Running && !snap_.network && !snap_.srt && !realtime_;
     if (fastFile && videoActive_)
         ImGui::TextColored(kAmber, "Reading faster than real time: turn on Real-time pacing to watch the video.");

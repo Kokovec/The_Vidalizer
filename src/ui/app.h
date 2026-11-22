@@ -1,9 +1,11 @@
 #pragma once
 
 #include "app/session.h"
+#include "video/audio_decoder.h"
 #include "video/video_decoder.h"
 
 #include <chrono>
+#include <cstdint>
 #include <map>
 #include <mutex>
 #include <optional>
@@ -13,6 +15,7 @@
 struct SDL_Window;
 struct SDL_Renderer;
 struct SDL_Texture;
+struct SDL_AudioStream;
 
 namespace vid::ui {
 
@@ -34,6 +37,8 @@ public:
     bool openUrl(const std::string& url);
     // A file path or a udp:// / rtp:// / srt:// URL (command line, drag and drop).
     void openSource(const std::string& source);
+    // Real-time pacing for files (the Input panel's checkbox).
+    void setRealtime(bool on) { realtime_ = on; }
 
 private:
     // app.cpp
@@ -55,6 +60,11 @@ private:
     core::SrtEndpoint srtEndpointFromFields() const;
     void refreshInterfaces();
     void updateVideo();                               // decoder PID selection, texture upload
+    void updateAudio();                               // audio PID selection, feeding the audio device
+    bool openAudioOut(int sampleRate, int channels);  // (re)opens the device stream for this format
+    void resetAudioOut();                             // drops what is queued, pauses until refilled
+    double audioQueuedSeconds() const;
+    std::optional<std::int64_t> audioClock() const;   // the PTS being heard (90 kHz), while playing
     void playClip(const std::filesystem::path& path); // analyze a captured clip in real time
     int interfaceIndex(const std::string& address); // 0 if empty; adds unknown addresses
 
@@ -100,6 +110,30 @@ private:
     // videoPid_ for the packet tap (analysis thread): -1 = Auto (first video stream).
     std::atomic<int> videoWanted_{-1};
     std::optional<VideoChoice> videoActive_;  // what the decoder was started on
+
+    // Audio (also declared before session_). It plays only for real-time inputs (a
+    // paced file, or a live one), and is then the clock the pictures are shown by.
+    video::AudioDecoder audio_;
+    struct AudioChoice {
+        core::Pid pid;
+        core::AudioCoding coding;
+    };
+    std::optional<core::Pid> audioPid_; // user's choice; nullopt = Auto (the video's program)
+    bool audioOff_ = false;
+    bool audioMuted_ = false;
+    float audioVolume_ = 1.0f;
+    bool audioAllowed_ = false;               // this analysis is real time
+    std::optional<AudioChoice> audioActive_;  // what is being decoded (or chosen but unsupported)
+    SDL_AudioStream* audioStream_ = nullptr;  // default playback device, F32 input
+    int audioRate_ = 0, audioChannels_ = 0;   // its input format
+    std::optional<std::int64_t> audioEndPts_; // PTS just after the last sample queued
+    bool audioPlaying_ = false;               // device running (after the prebuffer)
+    std::string audioError_;                  // the audio device couldn't be opened
+    std::vector<video::AudioChunk> audioChunks_;
+    double audioQueueAverage_ = 0.0;               // seconds queued, smoothed
+    static constexpr double kAudioPrebuffer = 0.2; // seconds queued before playing starts
+    static constexpr double kAudioTarget = 0.3;    // seconds queued the playback rate aims for
+    static constexpr double kAudioMaxQueue = 1.5;  // more is dropped
     video::Picture picture_;
     bool havePicture_ = false;
     SDL_Texture* videoTexture_ = nullptr;

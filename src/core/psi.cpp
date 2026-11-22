@@ -2,6 +2,8 @@
 
 #include "core/crc32.h"
 
+#include <string_view>
+
 namespace vid::core {
 
 namespace {
@@ -243,6 +245,68 @@ bool isAudioStreamType(std::uint8_t t)
     default:
         return false;
     }
+}
+
+AudioCoding audioCoding(const ElementaryStream& es)
+{
+    switch (es.streamType) {
+    case 0x03: case 0x04: return AudioCoding::Mpeg;
+    case 0x0F: return AudioCoding::AacAdts;
+    case 0x11: return AudioCoding::AacLatm;
+    case 0x1C: return AudioCoding::Other; // MPEG-4 audio without transport syntax
+    case 0x81: return AudioCoding::Ac3;   // ATSC
+    case 0x87: return AudioCoding::Eac3;  // ATSC
+    case 0x06: break;
+    default: return AudioCoding::None;
+    }
+    const auto& d = es.descriptors;
+    AudioCoding registered = AudioCoding::None;
+    for (std::size_t i = 0; i + 2 <= d.size();) {
+        const std::uint8_t tag = d[i];
+        const std::size_t len = d[i + 1];
+        if (i + 2 + len > d.size()) break;
+        const std::uint8_t* body = d.data() + i + 2;
+        i += 2 + len;
+        switch (tag) {
+        case 0x6A: return AudioCoding::Ac3;
+        case 0x7A: return AudioCoding::Eac3;
+        case 0x7B: return AudioCoding::Dts;
+        case 0x7C: return AudioCoding::AacAdts;
+        case 0x7F:
+            if (len >= 1 && body[0] == 0x15) return AudioCoding::Ac4; // AC-4 extension descriptor
+            break;
+        case 0x05: // registration_descriptor; a DVB descriptor, if any, is more specific
+            if (len >= 4 && registered == AudioCoding::None) {
+                const std::string_view id(reinterpret_cast<const char*>(body), 4);
+                if (id == "AC-3") registered = AudioCoding::Ac3;
+                else if (id == "EAC3") registered = AudioCoding::Eac3;
+                else if (id == "DTS1" || id == "DTS2" || id == "DTS3") registered = AudioCoding::Dts;
+                else if (id == "Opus") registered = AudioCoding::Opus;
+                else if (id == "BSSD") registered = AudioCoding::Smpte302m;
+            }
+            break;
+        default: break;
+        }
+    }
+    return registered;
+}
+
+const char* audioCodingName(AudioCoding c)
+{
+    switch (c) {
+    case AudioCoding::None: return "none";
+    case AudioCoding::Mpeg: return "MPEG audio";
+    case AudioCoding::AacAdts: return "AAC (ADTS)";
+    case AudioCoding::AacLatm: return "AAC (LATM)";
+    case AudioCoding::Ac3: return "AC-3";
+    case AudioCoding::Eac3: return "E-AC-3";
+    case AudioCoding::Dts: return "DTS";
+    case AudioCoding::Ac4: return "AC-4";
+    case AudioCoding::Opus: return "Opus";
+    case AudioCoding::Smpte302m: return "SMPTE 302M";
+    case AudioCoding::Other: return "MPEG-4 audio";
+    }
+    return "?";
 }
 
 const char* streamTypeName(std::uint8_t t)

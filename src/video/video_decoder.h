@@ -1,12 +1,14 @@
 #pragma once
 // Decodes one video PID of a transport stream (MPEG-1/2, H.264, HEVC) on its own
-// thread with FFmpeg, keeping only the newest picture for display. No UI code.
+// thread with FFmpeg. Decoded pictures wait in a short queue until shown: the newest
+// at once, or each at its PTS against a clock (the audio being played). No UI code.
 
 #include "core/types.h"
 
 #include <atomic>
 #include <condition_variable>
 #include <cstdint>
+#include <deque>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -33,7 +35,7 @@ struct Picture {
     bool keyFrame = false;
     bool corrupt = false;       // the decoder concealed errors in this picture
     std::uint64_t number = 0;   // pictures decoded so far
-    std::optional<std::int64_t> pts; // 90 kHz
+    std::optional<std::int64_t> pts; // 90 kHz (33 bits); extrapolated when the stream gives none
     std::vector<std::uint8_t> y, u, v; // pitch = width, (width + 1) / 2
 };
 
@@ -53,6 +55,7 @@ struct DecoderStats {
     std::uint64_t corruptFrames = 0;
     std::uint64_t decodeErrors = 0; // packets the decoder rejected
     std::uint64_t overflows = 0;    // times the input queue overflowed and was dropped
+    std::uint64_t skipped = 0;      // decoded pictures never shown (late, or the queue was full)
     std::string lastError;
 };
 
@@ -77,12 +80,18 @@ public:
     // it may be cut mid-frame.
     void endOfStream();
 
-    // Moves the newest picture into `out` if there is one newer than the last
-    // taken. `out`'s buffers are reused.
-    bool takePicture(Picture& out);
+    // Moves a picture into `out` if one is due, and returns true. Without a clock,
+    // the newest decoded picture is due. With a clock (the 90 kHz PTS being heard),
+    // the latest picture whose PTS has been reached is (a picture without a PTS, or
+    // more than 5 s from the clock, after a jump, is due at once); earlier ones are
+    // skipped. `out`'s buffers are reused.
+    bool takePicture(Picture& out, std::optional<std::int64_t> clock = std::nullopt);
     DecoderStats stats() const;
 
     static constexpr std::size_t kMaxQueueBytes = 32u << 20;
+    // Decoded pictures waiting to be shown; beyond either limit the oldest is dropped.
+    static constexpr std::size_t kMaxReadyBytes = 256u << 20;
+    static constexpr std::size_t kMaxReadyPictures = 90;
 
 private:
     struct Codecs; // FFmpeg state, decoder thread only
@@ -112,10 +121,13 @@ private:
     bool clear_ = false;
     std::uint64_t generation_ = 0;
 
-    mutable std::mutex pictureMutex_; // front_, stats_
-    Picture front_;
-    bool fresh_ = false;
+    mutable std::mutex pictureMutex_; // ready_, spare_, stats_
+    std::deque<Picture> ready_;       // decoded, not yet shown; oldest first
+    std::size_t readyBytes_ = 0;
+    std::vector<Picture> spare_;      // shown pictures, their buffers to reuse
     DecoderStats stats_;
+    void clearReady();         // pictureMutex_ held
+    void recycle(Picture&& p); // pictureMutex_ held
 
     std::thread thread_;
 };

@@ -9,7 +9,8 @@
 namespace vid::core {
 
 // ETSI TR 101 290 indicators: Priority 1, 2 and 3 (3.3, 3.9 and 3.10, which need a
-// T-STD buffer model, are not implemented).
+// T-STD buffer model, are not implemented), and PES checks that aren't part of
+// TR 101 290 ("priority" 4).
 enum class Indicator : std::uint8_t {
     TsSyncLoss,            // 1.1
     SyncByteError,         // 1.2
@@ -35,6 +36,9 @@ enum class Indicator : std::uint8_t {
     EitPfError,            // 3.6c
     RstError,              // 3.7
     TdtError,              // 3.8
+    PesLengthError,        // PES.1 (not TR 101 290)
+    PesStartError,         // PES.2 (not TR 101 290)
+    PtsDtsError,           // PES.3 (not TR 101 290)
     Count
 };
 
@@ -43,7 +47,7 @@ inline constexpr std::size_t kIndicatorCount = static_cast<std::size_t>(Indicato
 struct IndicatorInfo {
     const char* id;   // "1.1"
     const char* name; // "TS_sync_loss"
-    int priority;
+    int priority; // 1-3, or kPesChecks
 };
 
 inline constexpr std::array<IndicatorInfo, kIndicatorCount> kIndicatorInfo{{
@@ -71,7 +75,11 @@ inline constexpr std::array<IndicatorInfo, kIndicatorCount> kIndicatorInfo{{
     {"3.6c", "EIT_PF_error", 3},
     {"3.7", "RST_error", 3},
     {"3.8", "TDT_error", 3},
+    {"PES.1", "PES_packet_length_error", 4},
+    {"PES.2", "PES_start_code_error", 4},
+    {"PES.3", "PTS_DTS_order_error", 4},
 }};
+inline constexpr int kPesChecks = 4; // the "priority" of the PES checks
 
 inline const IndicatorInfo& info(Indicator i) { return kIndicatorInfo[static_cast<std::size_t>(i)]; }
 

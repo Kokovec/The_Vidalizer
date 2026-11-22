@@ -285,6 +285,17 @@ private:
     std::map<Pid, PcrState> pcr_;         // per PCR PID referenced by the PMTs (2.3, 2.4)
     std::map<Pid, std::uint8_t> esTypes_; // video/audio PIDs from the PMTs, for 2.5
     std::map<Pid, Time> ptsDeadlines_;    // from each such PID's first PES start (2.5)
+
+    // PES checks (not TR 101 290), per PID the PMTs say carries PES.
+    struct PesState {
+        bool active = false;                  // inside a PES whose start was seen intact
+        std::size_t declared = 0;             // PES_packet_length (0 = unbounded)
+        std::size_t received = 0;             // bytes after the length field so far
+        std::optional<std::uint64_t> lastDts; // decode time (DTS, else PTS) of the last PES, 90 kHz
+        bool orderChecked = false;            // video/audio: decode time order is checked
+    };
+    std::map<Pid, PesState> pes_;
+    void checkPesStructure(const TsPacket& p, PesState& st, bool ccBroken);
     bool catSeen_ = false;                // 2.6
     Time nextCatError_{0};
 

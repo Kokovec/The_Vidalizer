@@ -4,6 +4,8 @@
 #include "app/logging.h"
 #include "ui/app.h"
 
+#include <string_view>
+
 int main(int argc, char** argv)
 {
     vid::logging::Options logOptions;
@@ -22,7 +24,15 @@ int main(int argc, char** argv)
     {
         vid::ui::App app;
         if (app.init()) {
-            if (argc > 1) app.openSource(argv[1]); // vidalizer.exe capture.ts | udp://239.1.1.1:1234
+            // vidalizer.exe [--realtime] capture.ts | udp://239.1.1.1:1234
+            const char* source = nullptr;
+            for (int i = 1; i < argc; ++i) {
+                if (std::string_view(argv[i]) == "--realtime")
+                    app.setRealtime(true); // pace a file at its PCR rate (and play its audio)
+                else if (!source)
+                    source = argv[i];
+            }
+            if (source) app.openSource(source);
             rc = app.run();
         }
     }

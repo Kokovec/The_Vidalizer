@@ -94,6 +94,10 @@ void Analyzer::onSyncLost()
         st.duplicates = 0;
         st.sections.reset();
     }
+    for (auto& [pid, st] : pes_) { // bytes were lost: PES lengths and order can't be judged
+        st.active = false;
+        st.lastDts.reset();
+    }
     // Nor PCR intervals or positions (bytes were skipped while hunting).
     for (auto& [pid, st] : pcr_) {
         st.last.reset();
@@ -189,6 +193,8 @@ void Analyzer::onPacket(std::span<const std::uint8_t> raw)
     if (p.malformed) ++stats.malformed;
 
     const CcResult cc = checkContinuity(p, st, stats);
+    if (cc != CcResult::Duplicate && p.hasPayload() && !p.malformed)
+        if (auto pes = pes_.find(p.pid); pes != pes_.end()) checkPesStructure(p, pes->second, cc == CcResult::Error);
 
     const bool pmtPid = isPmtPid(p.pid);
     if (p.scrambling) {
@@ -589,10 +595,23 @@ void Analyzer::rebuildPidDeadlines()
             pcr[prog.pmt->pcrPid] = old != pcr_.end() ? std::move(old->second) : PcrState{};
         }
         for (const auto& s : prog.pmt->streams)
-            if (isVideoStreamType(s.streamType) || isAudioStreamType(s.streamType)) es[s.pid] = s.streamType;
+            if (isVideoStreamType(s.streamType) || isAudioStream(s)) es[s.pid] = s.streamType;
     }
     pcr_ = std::move(pcr);
     esTypes_ = std::move(es);
+    // PES checks: video, audio, PES private data (0x06) and metadata PES (0x15).
+    std::map<Pid, PesState> pes;
+    for (const auto& [num, prog] : programs_) {
+        if (!prog.pmt) continue;
+        for (const auto& s : prog.pmt->streams) {
+            const bool media = isVideoStreamType(s.streamType) || isAudioStream(s);
+            if (!media && s.streamType != 0x06 && s.streamType != 0x15) continue;
+            auto old = pes_.find(s.pid);
+            PesState& st = pes[s.pid] = old != pes_.end() ? old->second : PesState{};
+            st.orderChecked = st.orderChecked || media;
+        }
+    }
+    pes_ = std::move(pes);
     // INT PIDs: private sections with data_broadcast_id 0x000B (IP/MAC notification).
     std::set<Pid> ints;
     for (const auto& [num, prog] : programs_)
@@ -951,6 +970,83 @@ void Analyzer::checkPes(const TsPacket& p)
     }
     ptsDeadlines_[p.pid] = now_ + options_.ptsInterval;
     if (!alarms_.empty()) clearCondition(Indicator::PtsError, p.pid);
+}
+
+namespace {
+std::uint64_t readPesTimestamp(const std::uint8_t* p)
+{
+    return (std::uint64_t{(p[0] >> 1) & 0x07u} << 30) | (std::uint64_t{p[1]} << 22) |
+           (std::uint64_t{p[2]} >> 1 << 15) | (std::uint64_t{p[3]} << 7) | (p[4] >> 1);
+}
+// a - b for 33-bit 90 kHz timestamps, across the wrap: in (-2^32, 2^32].
+std::int64_t timestampDiff(std::uint64_t a, std::uint64_t b)
+{
+    constexpr std::uint64_t kMod = 1ull << 33;
+    const std::uint64_t d = (a - b) & (kMod - 1);
+    return d > (kMod >> 1) ? static_cast<std::int64_t>(d) - static_cast<std::int64_t>(kMod) : static_cast<std::int64_t>(d);
+}
+} // namespace
+
+// PES checks (not TR 101 290) on the PIDs the PMTs say carry PES:
+//   PES.1 a PES_packet_length that doesn't match the bytes before the next PES start;
+//   PES.2 a payload_unit_start packet that doesn't begin with a PES start code;
+//   PES.3 PTS_DTS_flags '01' (forbidden), a DTS later than its PTS, or on video and
+//         audio PIDs a decode time (DTS, else PTS) going backwards without the
+//         discontinuity_indicator.
+// A PES that lost packets (CC error, sync loss) isn't judged on its length.
+void Analyzer::checkPesStructure(const TsPacket& p, PesState& st, bool ccBroken)
+{
+    const auto d = p.payload;
+    if (p.scrambling) { // TS-level scrambling hides the PES header
+        st.active = false;
+        st.lastDts.reset();
+        return;
+    }
+    if (p.af.discontinuity) st.lastDts.reset();
+    if (!p.pusi) {
+        if (ccBroken)
+            st.active = false;
+        else if (st.active)
+            st.received += d.size();
+        return;
+    }
+    if (st.active && !ccBroken && st.declared != 0 && st.received != st.declared)
+        raise(Indicator::PesLengthError, p.pid,
+              std::format("PES_packet_length {} but {} bytes before the next PES", st.declared, st.received));
+    st.active = false;
+    if (d.size() < 3) return;
+    if (d[0] != 0x00 || d[1] != 0x00 || d[2] != 0x01) {
+        raise(Indicator::PesStartError, p.pid,
+              std::format("payload_unit_start without a PES start code ({:02X} {:02X} {:02X})", d[0], d[1], d[2]));
+        return;
+    }
+    if (d.size() < 6) return;
+    st.active = true;
+    st.declared = (std::size_t{d[4]} << 8) | d[5];
+    st.received = d.size() - 6;
+
+    switch (d[3]) { // stream_ids without the optional PES header
+    case 0xBC: case 0xBE: case 0xBF: case 0xF0: case 0xF1: case 0xF2: case 0xF8: case 0xFF: return;
+    default: break;
+    }
+    if (d.size() < 9 || (d[6] & 0xC0) != 0x80) return; // the optional header starts with '10'
+    const int flags = d[7] >> 6;
+    if (flags == 1) {
+        raise(Indicator::PtsDtsError, p.pid, "PTS_DTS_flags '01' (forbidden)");
+        return;
+    }
+    if (flags == 0 || d.size() < (flags == 3 ? 19u : 14u)) return;
+    const std::uint64_t pts = readPesTimestamp(&d[9]);
+    const std::uint64_t dts = flags == 3 ? readPesTimestamp(&d[14]) : pts;
+    if (flags == 3)
+        if (const auto ahead = timestampDiff(dts, pts); ahead > 0)
+            raise(Indicator::PtsDtsError, p.pid, std::format("DTS {:.1f} ms after its PTS", ahead / 90.0));
+    if (!st.orderChecked) return;
+    if (st.lastDts)
+        if (const auto step = timestampDiff(dts, *st.lastDts); step < 0)
+            raise(Indicator::PtsDtsError, p.pid,
+                  std::format("{} went back {:.1f} ms", flags == 3 ? "DTS" : "PTS", -step / 90.0));
+    st.lastDts = dts;
 }
 
 // ---------------------------------------------------------------------------
