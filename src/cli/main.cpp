@@ -134,6 +134,13 @@ void printReport(const Analyzer& a, std::size_t maxEvents, const std::string& ti
     if (a.bytesSkipped()) std::printf("Bytes skipped : %llu (while hunting for sync)\n",
                                       static_cast<unsigned long long>(a.bytesSkipped()));
     if (auto id = a.transportStreamId()) std::printf("TS id         : %u\n", *id);
+    if (const auto& net = a.network()) {
+        std::printf("Network       : \"%s\" (network id %u, NIT v%u)\n", net->name.c_str(), net->networkId, net->version);
+        const auto tsid = a.transportStreamId();
+        for (const auto& [id, ts] : net->transportStreams)
+            if (!ts.delivery.empty() && (!tsid || id == *tsid))
+                std::printf("Delivery      : %s\n", ts.delivery.c_str());
+    }
     if (auto pid = a.clockPid()) std::printf("Clock PID     : 0x%04X\n", *pid);
 
     std::printf("\nPrograms (%zu)\n", a.programs().size());
@@ -153,6 +160,26 @@ void printReport(const Analyzer& a, std::size_t maxEvents, const std::string& ti
         std::printf("  PCR 0x%04X  v%u\n", prog.pmt->pcrPid, prog.pmt->version);
         for (const auto& es : prog.pmt->streams)
             std::printf("    0x%04X  type 0x%02X  %s\n", es.pid, es.streamType, describeStream(es).c_str());
+    }
+
+    for (const auto& t : a.ipMacTables()) {
+        std::printf("\nIP/MAC notification (INT) on PID 0x%04X: platform 0x%06X", t.pid, t.platformId);
+        if (!t.platformName.empty()) std::printf(" \"%s\"", t.platformName.c_str());
+        if (!t.providerName.empty() && t.providerName != t.platformName) std::printf(" (%s)", t.providerName.c_str());
+        std::printf(", v%u, %zu entries\n", t.version, t.entries.size());
+        for (const auto& e : t.entries) {
+            std::string targets;
+            for (const auto& tg : e.targets) targets += (targets.empty() ? "" : ", ") + tg;
+            std::printf("  %-22s", targets.c_str());
+            if (e.location) {
+                std::printf(" -> service %u", e.location->serviceId);
+                if (auto svc = a.services().find(e.location->serviceId); svc != a.services().end())
+                    std::printf(" \"%s\"", svc->second.name.c_str());
+                std::printf(", component %u", e.location->componentTag);
+            }
+            if (e.timeSlice) std::printf("; %s", describeTimeSlice(*e.timeSlice).c_str());
+            std::puts("");
+        }
     }
 
     std::printf("\nPIDs (%zu)\n", a.pids().size());

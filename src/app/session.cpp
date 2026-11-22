@@ -331,6 +331,8 @@ Snapshot Session::snapshot() const
     s.pids = a.pids();
     s.programs = a.programs();
     s.services = a.services();
+    s.dvbNetwork = a.network();
+    s.ipMacTables = a.ipMacTables();
     return s;
 }
 

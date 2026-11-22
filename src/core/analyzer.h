@@ -3,11 +3,14 @@
 #include "core/pcr_clock.h"
 #include "core/psi.h"
 #include "core/section.h"
+#include "core/si.h"
 #include "core/tr101290.h"
 #include "core/ts_framer.h"
 
 #include <array>
 #include <bitset>
+#include <set>
+#include <tuple>
 #include <deque>
 #include <functional>
 #include <map>
@@ -124,6 +127,11 @@ public:
     std::uint64_t psiVersion() const { return psiVersion_; }
     // Service names and types from the SDT actual, by service_id (= program number).
     const std::map<std::uint16_t, SdtService>& services() const { return services_; }
+    // The network from the NIT actual (name, delivery systems), once one arrived.
+    const std::optional<NetworkInfo>& network() const { return network_; }
+    // IP/MAC Notification Tables, from PIDs the PMTs mark as INT (data_broadcast_id 0x000B),
+    // one per PID and platform, sections merged.
+    std::vector<IpMacTable> ipMacTables() const;
 
 private:
     struct PidState {
@@ -222,6 +230,9 @@ private:
     std::map<std::uint16_t, ProgramInfo> programs_;
     std::uint64_t psiVersion_ = 0;
     std::map<std::uint16_t, SdtService> services_;
+    std::optional<NetworkInfo> network_;
+    std::set<Pid> intPids_;                                                     // INT PIDs from the PMTs
+    std::map<std::tuple<Pid, std::uint32_t, std::uint8_t>, IpMacTable> intSections_; // (PID, platform, section)
     struct PendingPat {
         std::uint8_t version = 0xFF;
         std::uint8_t lastSection = 0;

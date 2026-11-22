@@ -75,6 +75,8 @@ std::optional<Sdt> parseSdtSection(std::span<const std::uint8_t> section); // ta
 // ISO/IEC 8859 selectors, UTF-8 (0x15) and UCS-2 (0x11). Control codes are dropped.
 std::string dvbTextToUtf8(std::span<const std::uint8_t> text);
 const char* serviceTypeName(std::uint8_t serviceType);
+// data_broadcast_id from a data_broadcast_id_descriptor (tag 0x66) in a descriptor loop.
+std::optional<std::uint16_t> findDataBroadcastId(std::span<const std::uint8_t> descriptors);
 
 const char* streamTypeName(std::uint8_t streamType);
 // MPEG-1/2, MPEG-4 part 2, H.264, HEVC, VVC and similar video stream_types.

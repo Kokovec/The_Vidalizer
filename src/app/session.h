@@ -49,6 +49,8 @@ struct Snapshot {
     std::map<core::Pid, core::PidStats> pids;
     std::map<std::uint16_t, core::ProgramInfo> programs;
     std::map<std::uint16_t, core::SdtService> services; // from the SDT actual
+    std::optional<core::NetworkInfo> dvbNetwork;        // from the NIT actual
+    std::vector<core::IpMacTable> ipMacTables;          // INTs
 
     std::optional<core::UdpStats> network; // set for UDP/RTP inputs
     std::optional<core::SrtStats> srt;     // set for SRT inputs

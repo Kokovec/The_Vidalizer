@@ -27,24 +27,13 @@ const char* dataBroadcastName(std::uint16_t id)
     }
 }
 
-std::optional<std::uint16_t> dataBroadcastId(const std::vector<std::uint8_t>& d)
-{
-    for (std::size_t i = 0; i + 2 <= d.size();) {
-        const std::size_t len = d[i + 1];
-        if (i + 2 + len > d.size()) break;
-        if (d[i] == 0x66 && len >= 2) return static_cast<std::uint16_t>((d[i + 2] << 8) | d[i + 3]);
-        i += 2 + len;
-    }
-    return std::nullopt;
-}
-
 } // namespace
 
 std::string describeStream(const ElementaryStream& es)
 {
     std::string name = streamTypeName(es.streamType);
     if (es.streamType >= 0x80) name += std::format(" 0x{:02X}", es.streamType);
-    if (const auto id = dataBroadcastId(es.descriptors)) {
+    if (const auto id = findDataBroadcastId(es.descriptors)) {
         const char* what = dataBroadcastName(*id);
         return what ? std::format("{} ({})", what, name) : std::format("data broadcast 0x{:04X} ({})", *id, name);
     }

@@ -166,6 +166,7 @@ add_library(vidalizer_core STATIC
   src/core/pcr_clock.cpp
   src/core/psi.cpp
   src/core/section.cpp
+  src/core/si.cpp
   src/core/ts_framer.cpp
   src/core/srt_input.cpp
   src/core/ts_packet.cpp

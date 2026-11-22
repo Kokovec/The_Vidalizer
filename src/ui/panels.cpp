@@ -475,6 +475,22 @@ void App::drawOverviewPanel()
                               "between the first and last TDT/TOT (UTC, 1 s resolution). Network inputs use\n"
                               "packet arrival time. Without any, timing checks and bitrates are off.");
         if (snap_.clockPid) row("Clock PID", pidText(snap_.clockPid));
+        if (snap_.dvbNetwork) {
+            const auto& net = *snap_.dvbNetwork;
+            row("Network", std::format("{} (id {}, NIT v{})", net.name.empty() ? "(no name)" : net.name, net.networkId,
+                                       net.version));
+            for (const auto& [id, ts] : net.transportStreams) {
+                if (ts.delivery.empty() || (snap_.tsid && id != *snap_.tsid)) continue;
+                ImGui::TableNextRow();
+                ImGui::TableNextColumn();
+                ImGui::TextDisabled("Delivery");
+                ImGui::TableNextColumn();
+                ImGui::PushTextWrapPos(0.0f);
+                ImGui::TextUnformatted(ts.delivery.c_str());
+                ImGui::PopTextWrapPos();
+                ImGui::SetItemTooltip("From the delivery system descriptor for this transport stream in the NIT.");
+            }
+        }
         if (snap_.networkPid) row("Network PID", pidText(snap_.networkPid));
         if (snap_.bytesSkipped) row("Bytes skipped", std::to_string(snap_.bytesSkipped));
         ImGui::EndTable();
@@ -495,6 +511,15 @@ void App::drawOverviewPanel()
                                 s.serviceType ? core::serviceTypeName(*s.serviceType) : "");
         }
         if (!open) continue;
+        // The IP streams the INT says this service carries.
+        for (const auto& t : snap_.ipMacTables)
+            for (const auto& e : t.entries) {
+                if (!e.location || e.location->serviceId != num) continue;
+                std::string targets;
+                for (const auto& tg : e.targets) targets += (targets.empty() ? "" : ", ") + tg;
+                ImGui::TextDisabled("IP %s", targets.c_str());
+                if (e.timeSlice) ImGui::SetItemTooltip("%s", core::describeTimeSlice(*e.timeSlice).c_str());
+            }
         if (!prog.pmt) {
             ImGui::TextColored(kAmber, "PMT 0x%04X not received", prog.pmtPid);
             ImGui::TreePop();
@@ -524,6 +549,43 @@ void App::drawOverviewPanel()
             ImGui::EndTable();
         }
         ImGui::TreePop();
+    }
+
+    // IP/MAC Notification Tables: which IP streams each service carries (DVB-H, IP datacast).
+    for (const auto& t : snap_.ipMacTables) {
+        std::string title = std::format("IP/MAC notification (INT), PID 0x{:04X}", t.pid);
+        ImGui::SeparatorText(title.c_str());
+        ImGui::TextDisabled("Platform 0x%06X %s%s%s, v%u", t.platformId, t.platformName.c_str(),
+                            t.providerName.empty() || t.providerName == t.platformName ? "" : " / ",
+                            t.providerName == t.platformName ? "" : t.providerName.c_str(), t.version);
+        const ImGuiTableFlags flags = ImGuiTableFlags_SizingFixedFit | ImGuiTableFlags_RowBg | ImGuiTableFlags_BordersInnerV;
+        if (!ImGui::BeginTable(std::format("int{}", t.pid).c_str(), 3, flags)) continue;
+        ImGui::TableSetupColumn("Target");
+        ImGui::TableSetupColumn("Service");
+        ImGui::TableSetupColumn("Time slicing / MPE-FEC");
+        ImGui::TableHeadersRow();
+        for (const auto& e : t.entries) {
+            ImGui::TableNextRow();
+            ImGui::TableNextColumn();
+            for (const auto& tg : e.targets) ImGui::TextUnformatted(tg.c_str());
+            ImGui::TableNextColumn();
+            if (e.location) {
+                const auto svc = snap_.services.find(e.location->serviceId);
+                ImGui::Text("%u %s", e.location->serviceId,
+                            svc != snap_.services.end() ? svc->second.name.c_str() : "");
+                ImGui::SetItemTooltip("Network %u, original network %u, TS %u, component tag %u",
+                                      e.location->networkId, e.location->originalNetworkId,
+                                      e.location->transportStreamId, e.location->componentTag);
+            }
+            ImGui::TableNextColumn();
+            if (e.timeSlice) {
+                const auto& ts = *e.timeSlice;
+                ImGui::Text("%s%s, max %d kbit/s", ts.timeSlicing ? "TS" : "-", ts.mpeFec == 1 ? " + FEC" : "",
+                            ts.maxAverageRateKbps);
+                ImGui::SetItemTooltip("%s", core::describeTimeSlice(ts).c_str());
+            }
+        }
+        ImGui::EndTable();
     }
     ImGui::End();
 }

@@ -246,7 +246,7 @@ Analyzer::CcResult Analyzer::checkContinuity(const TsPacket& p, PidState& st, Pi
 bool Analyzer::isSectionPid(Pid pid) const
 {
     return pid == kPatPid || pid == kCatPid || isPmtPid(pid) || pid == 0x0010 || pid == 0x0011 || pid == 0x0012 ||
-           pid == 0x0013 || pid == 0x0014 || (networkPid_ && pid == *networkPid_);
+           pid == 0x0013 || pid == 0x0014 || (networkPid_ && pid == *networkPid_) || intPids_.contains(pid);
 }
 
 void Analyzer::onSection(Pid pid, std::span<const std::uint8_t> section)
@@ -256,10 +256,37 @@ void Analyzer::onSection(Pid pid, std::span<const std::uint8_t> section)
     // Long-form sections carry a CRC_32; so does the TOT (table_id 0x73), though it's
     // short-form. The TDT (0x70) has none.
     const bool hasCrc = h->syntaxIndicator || h->tableId == 0x73;
-    if (hasCrc && !sectionCrcValid(section)) { // 2.2; the section is not used
+    if (hasCrc && !sectionCrcValid(section)) { // the section is not used
         ++pidStats_[pid].crcErrors;
-        raise(Indicator::CrcError, pid, std::format("CRC error in a section with table_id 0x{:02X}", h->tableId));
+        if (!intPids_.contains(pid)) // 2.2 covers PSI/SI tables, not the INT
+            raise(Indicator::CrcError, pid, std::format("CRC error in a section with table_id 0x{:02X}", h->tableId));
         return;
+    }
+
+    // IP/MAC Notification Table (EN 301 192) on a PID the PMTs mark as INT.
+    if (intPids_.contains(pid)) {
+        if (h->tableId == 0x4C && h->currentNext)
+            if (auto t = parseIntSection(section)) {
+                t->pid = pid;
+                auto& slot = intSections_[{pid, t->platformId, t->sectionNumber}];
+                if (slot.entries.empty() || slot.version != t->version)
+                    coreLog()->debug("INT on PID {:#06x}: platform {:#08x} \"{}\", v{}, {} entries", pid, t->platformId,
+                                     t->platformName, t->version, t->entries.size());
+                slot = std::move(*t);
+            }
+        return;
+    }
+
+    // Network name and delivery systems from the NIT actual.
+    if (pid == nitPid() && h->tableId == 0x40 && h->currentNext) {
+        if (auto nit = parseNitSection(section)) {
+            if (!network_ || network_->networkId != nit->networkId || network_->version != nit->version) {
+                network_ = NetworkInfo{nit->networkId, nit->version, {}, {}};
+                coreLog()->debug("NIT v{}: network {} \"{}\"", nit->version, nit->networkId, nit->name);
+            }
+            if (!nit->name.empty()) network_->name = nit->name;
+            for (auto& ts : nit->transportStreams) network_->transportStreams[ts.transportStreamId] = std::move(ts);
+        }
     }
 
     if (pid == kCatPid) { // 2.6
@@ -423,6 +450,16 @@ void Analyzer::rebuildPidDeadlines()
     }
     pcr_ = std::move(pcr);
     esTypes_ = std::move(es);
+    // INT PIDs: private sections with data_broadcast_id 0x000B (IP/MAC notification).
+    std::set<Pid> ints;
+    for (const auto& [num, prog] : programs_)
+        if (prog.pmt)
+            for (const auto& s : prog.pmt->streams)
+                if (findDataBroadcastId(s.descriptors) == std::uint16_t{0x000B}) ints.insert(s.pid);
+    if (ints != intPids_) {
+        intPids_ = std::move(ints);
+        std::erase_if(intSections_, [this](const auto& kv) { return !intPids_.contains(std::get<0>(kv.first)); });
+    }
     std::erase_if(ptsDeadlines_, [this](const auto& kv) { return !esTypes_.contains(kv.first); });
     rebuildReferenced();
 }
@@ -430,6 +467,21 @@ void Analyzer::rebuildPidDeadlines()
 // ---------------------------------------------------------------------------
 // Priority 3: DVB SI (3.1, 3.2, 3.4a, 3.5, 3.6, 3.7, 3.8)
 // ---------------------------------------------------------------------------
+
+std::vector<IpMacTable> Analyzer::ipMacTables() const
+{
+    std::vector<IpMacTable> out;
+    for (const auto& [key, section] : intSections_) {
+        if (out.empty() || out.back().pid != section.pid || out.back().platformId != section.platformId) {
+            out.push_back(section);
+        } else {
+            auto& t = out.back();
+            t.entries.insert(t.entries.end(), section.entries.begin(), section.entries.end());
+            t.lastSectionNumber = std::max(t.lastSectionNumber, section.lastSectionNumber);
+        }
+    }
+    return out;
+}
 
 bool Analyzer::psiComplete() const
 {
