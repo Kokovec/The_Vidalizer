@@ -338,6 +338,23 @@ TEST_CASE("2.4 isn't judged on a variable-bitrate stream")
     CHECK_FALSE(r->analyzer.pids().at(kVideo).pcrConstantRate);
 }
 
+TEST_CASE("2.4 isn't judged without null packets (VBR output such as VLC's)")
+{
+    // The same constant packet rate and the same +2 us PCR fault as above, but the
+    // null packets are carried as data on another PID: without stuffing the stream
+    // can't be shown to be constant-rate, so the PCR isn't judged.
+    auto packets = spts();
+    const std::size_t bad = pcrPacketAt(packets, 1500);
+    setPcr(packets[bad], pcrOf(packets[bad]) + 54);
+    std::uint8_t cc = 0;
+    for (auto& p : packets)
+        if (pidOf(p) == kNullPid) p = makePacket(0x0300, cc++ & 0x0F, Bytes(184, 0xAA));
+    const auto r = run(packets);
+    CHECK(count(r->analyzer, Indicator::PcrAccuracyError) == 0);
+    CHECK_FALSE(r->analyzer.pids().at(kVideo).pcrConstantRate);
+    CHECK_FALSE(r->analyzer.pids().at(kVideo).pcrAccuracyNs);
+}
+
 TEST_CASE("2.5 PTS_error: a flowing video PID without a PTS for more than 700 ms")
 {
     auto packets = spts(4000);

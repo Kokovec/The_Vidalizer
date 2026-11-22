@@ -172,6 +172,8 @@ void Analyzer::onPacket(std::span<const std::uint8_t> raw)
         return;
     }
 
+    if (p.pid == kNullPid) lastNullPacket_ = totalPackets_; // stuffing: the stream is held at a constant rate (2.4)
+
     // 3.4a: a PID the PAT/PMTs/CAT don't refer to (0x0000-0x001F are reserved for PSI/SI).
     if (options_.priority3 != Priority3Mode::Off && p.pid >= 0x0020 && p.pid != kNullPid && p.pid != 0x1FFB &&
         !referenced_[p.pid])
@@ -967,12 +969,20 @@ void Analyzer::checkPcr(const TsPacket& p, PidStats& stats)
 // position over the last second; the newest PCR's distance from the line is its
 // error. Only meaningful for constant bitrate: if the rate between consecutive PCRs
 // strays from the fit by more than 2%, the stream is variable-bitrate and the PCR
-// isn't judged.
+// isn't judged. Nor is it without null packets in the window: a constant-rate
+// stream needs stuffing to hold its rate, and a VBR one (ffmpeg's or VLC's default
+// output, which has none) can stay within 2% for a second by chance; at 70 ms
+// intervals 2% is 1.4 ms, far over the 500 ns limit (VLC over UDP failed 2.4).
 void Analyzer::checkPcrAccuracy(Pid pid, PcrState& st, PidStats& stats)
 {
     auto& w = st.window;
     while (w.size() > 2 && w.back().ticks - w.front().ticks > kAccuracyWindowTicks) w.pop_front();
     if (w.size() < kAccuracyMinPcrs) return;
+    const auto windowStart = st.originPacket + static_cast<std::uint64_t>(w.front().packet);
+    if (!lastNullPacket_ || *lastNullPacket_ < windowStart) {
+        stats.pcrConstantRate = false;
+        return;
+    }
 
     double mx = 0, my = 0;
     for (const auto& pt : w) {

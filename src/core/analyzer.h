@@ -230,6 +230,7 @@ private:
     TsFramer framer_;
     PcrClock pcrClock_;
     double clockNsPerPacket_ = 0.0; // the clock's packet rate before the current packet (2.3b)
+    std::optional<std::uint64_t> lastNullPacket_; // totalPackets_ at the last null packet (2.4: constant rate)
     Time arrival_{0};
     Time now_{0};
     bool started_ = false;
