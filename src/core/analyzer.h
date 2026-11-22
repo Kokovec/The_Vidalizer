@@ -47,6 +47,9 @@ struct AnalyzerOptions {
     // the stream is judged DVB (siStandard()).
     Priority3Mode priority3 = Priority3Mode::Auto;
     Time standardDecideAfter = 10s; // no DVB/ATSC/ISDB tables for this long: SiStandard::None
+    // DVB tables that ISDB shares (NIT, EIT, TDT/TOT) make the stream DVB only after
+    // this long without a BIT or ISDB NIT descriptors (both come about every second).
+    Time isdbGrace = 1500ms;
     Time siMinInterval = 25ms;          // 3.1/3.5/3.6/3.7/3.8: the same section again sooner is an error
     Time nitInterval = 10s;             // 3.1a/b
     Time sdtActualInterval = 2s;        // 3.5a
@@ -260,13 +263,27 @@ private:
         bool nit = false, eit = false, time = false, rst = false; // DVB
         bool sdt = false;                                          // not decisive alone
         bool psip = false, ga94 = false;                           // ATSC
-        bool bit = false;                                          // ISDB
+        bool bit = false, isdbNit = false;                         // ISDB
+        // NIT, EIT and TDT/TOT are also ISDB's: they only make the stream DVB once
+        // isdbGrace has passed with no ISDB sign (an RST is DVB's alone).
+        std::optional<Time> dvbTablesSince;
+        bool dvbConfirmed = false; // the grace passed (latched)
     } evidence_;
     Time startTime_{0};
     SiStandard loggedStandard_ = SiStandard::Unknown;
     bool inputEnded_ = false;
     void noteStandard(Pid pid, std::uint8_t tableId);
-    void logStandard(); // logs siStandard() when it changes
+    void logStandard(); // logs siStandard() when it changes; settles held_
+    bool priority3Tentative() const; // Auto, DVB tables seen, but not yet known not to be ISDB
+    struct HeldP3 {                  // a Priority 3 raise or clear while priority3Tentative()
+        Time time;
+        bool raise;
+        Indicator indicator;
+        std::optional<Pid> pid;
+        std::string detail;
+        ErrorKind kind;
+    };
+    std::vector<HeldP3> held_;
     std::set<Pid> intPids_;                                                     // INT PIDs from the PMTs
     std::map<std::tuple<Pid, std::uint32_t, std::uint8_t>, IpMacTable> intSections_; // (PID, platform, section)
     struct PendingPat {

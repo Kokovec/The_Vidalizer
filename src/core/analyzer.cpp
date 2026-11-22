@@ -302,14 +302,18 @@ void Analyzer::noteStandard(Pid pid, std::uint8_t tid)
     else if (pid == 0x0014 && (tid == 0x70 || tid == 0x73)) e.time = true;
     else if (pid == kAtscPsipPid && tid >= 0xC7 && tid <= 0xCD) e.psip = true; // MGT, VCT, RRT, EIT, ETT, STT
     else if (pid == kIsdbBitPid && tid == 0xC4) e.bit = true;
+    if (!e.dvbTablesSince && (e.nit || e.eit || e.time)) e.dvbTablesSince = now_;
 }
 
 SiStandard Analyzer::siStandard() const
 {
     const auto& e = evidence_;
     if (e.psip || e.ga94) return SiStandard::Atsc;
-    if (e.bit) return SiStandard::Isdb;
-    if (e.nit || e.eit || e.time || e.rst) return SiStandard::Dvb;
+    if (e.bit || e.isdbNit) return SiStandard::Isdb;
+    if (e.rst) return SiStandard::Dvb;
+    if (e.dvbTablesSince)
+        return e.dvbConfirmed || inputEnded_ || now_ - *e.dvbTablesSince >= options_.isdbGrace ? SiStandard::Dvb
+                                                                                              : SiStandard::Unknown;
     if (inputEnded_ || (started_ && now_ - startTime_ >= options_.standardDecideAfter)) return SiStandard::None;
     return SiStandard::Unknown;
 }
@@ -325,6 +329,24 @@ void Analyzer::logStandard()
     const SiStandard s = siStandard();
     if (s == loggedStandard_) return;
     loggedStandard_ = s;
+    if (s == SiStandard::Dvb) evidence_.dvbConfirmed = true; // stays DVB while held errors replay at their times
+    if (s != SiStandard::Unknown && !held_.empty()) {
+        // Settled: Priority 3 errors held while it might have been ISDB are reported
+        // (at their own times) if it is DVB, else dropped.
+        auto held = std::move(held_);
+        held_.clear();
+        if (priority3Active()) {
+            const Time now = now_;
+            for (auto& h : held) {
+                now_ = h.time;
+                if (h.raise)
+                    raise(h.indicator, h.pid, std::move(h.detail), h.kind);
+                else
+                    clearCondition(h.indicator, h.pid);
+            }
+            now_ = now;
+        }
+    }
     coreLog()->info("SI standard: {} ({}) at {:.3f} s{}", siStandardName(s), siStandardEvidence(),
                     std::chrono::duration<double>(now_).count(),
                     options_.priority3 != Priority3Mode::Auto ? ""
@@ -341,7 +363,10 @@ std::string Analyzer::siStandardEvidence() const
         if (e.psip) parts.push_back("PSIP on PID 0x1FFB");
         if (e.ga94) parts.push_back("GA94 registration in a PMT");
         break;
-    case SiStandard::Isdb: parts.push_back("BIT on PID 0x0024"); break;
+    case SiStandard::Isdb:
+        if (e.bit) parts.push_back("BIT on PID 0x0024");
+        if (e.isdbNit) parts.push_back("ISDB descriptors in the NIT");
+        break;
     case SiStandard::Dvb:
         if (e.nit) parts.push_back("NIT");
         if (e.sdt) parts.push_back("SDT");
@@ -367,6 +392,12 @@ bool Analyzer::priority3Active() const
     case Priority3Mode::Auto: break;
     }
     return siStandard() == SiStandard::Dvb;
+}
+
+bool Analyzer::priority3Tentative() const
+{
+    return options_.priority3 == Priority3Mode::Auto && evidence_.dvbTablesSince &&
+           siStandard() == SiStandard::Unknown;
 }
 
 const char* priority3ModeName(Priority3Mode m)
@@ -414,6 +445,7 @@ void Analyzer::onSection(Pid pid, std::span<const std::uint8_t> section)
     // Network name and delivery systems from the NIT actual.
     if (pid == nitPid() && h->tableId == 0x40 && h->currentNext) {
         if (auto nit = parseNitSection(section)) {
+            if (nit->isdbDescriptors) evidence_.isdbNit = true;
             if (!network_ || network_->networkId != nit->networkId || network_->version != nit->version) {
                 network_ = NetworkInfo{nit->networkId, nit->version, {}, {}};
                 coreLog()->debug("NIT v{}: network {} \"{}\"", nit->version, nit->networkId, nit->name);
@@ -1077,6 +1109,7 @@ void Analyzer::checkPesStructure(const TsPacket& p, PesState& st, bool ccBroken)
 
 void Analyzer::checkTimers()
 {
+    logStandard(); // settles held Priority 3 errors before the checks look at alarms_
     if (now_ > patDeadline_) {
         raise(Indicator::PatError, kPatPid,
               std::format("no PAT for more than {} ms", toMs(options_.patInterval)), ErrorKind::Condition);
@@ -1136,7 +1169,20 @@ void Analyzer::raise(Indicator i, std::optional<Pid> pid, std::string detail, Er
     // Priority 3 in Auto before the stream is known to be DVB (or not DVB at all): not
     // reported. Timeouts repeat once per interval, so a table still missing once the
     // stream turns out to be DVB is reported then.
-    if (info(i).priority == 3 && !priority3Active()) return;
+    if (info(i).priority == 3 && !held_.empty() && priority3Active()) logStandard(); // replay what's held first
+    if (info(i).priority == 3 && !priority3Active()) {
+        // DVB tables seen, but they could still be ISDB's: held until that's settled.
+        if (!priority3Tentative()) return;
+        if (kind == ErrorKind::Condition) { // already held and not cleared since: once (callers test alarms_)
+            for (auto it = held_.rbegin(); it != held_.rend(); ++it)
+                if (it->indicator == i && it->pid == pid) {
+                    if (it->raise && it->kind == ErrorKind::Condition) return;
+                    break;
+                }
+        }
+        held_.push_back({now_, true, i, pid, std::move(detail), kind});
+        return;
+    }
     auto& s = indicators_[static_cast<std::size_t>(i)];
     ++s.count;
     s.lastTime = now_;
@@ -1166,6 +1212,10 @@ void Analyzer::raise(Indicator i, std::optional<Pid> pid, std::string detail, Er
 // alarm clears now unless a one-off error on the same key is still within its hold time.
 void Analyzer::clearCondition(Indicator i, std::optional<Pid> pid)
 {
+    if (!held_.empty() && info(i).priority == 3 && !priority3Active()) {
+        held_.push_back({now_, false, i, pid, {}, ErrorKind::Condition});
+        return;
+    }
     auto it = alarms_.find(alarmKey(i, pid));
     if (it == alarms_.end()) return;
     AlarmState& alarm = it->second;

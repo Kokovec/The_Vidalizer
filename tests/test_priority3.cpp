@@ -1,6 +1,7 @@
 // TR 101 290 Priority 3 (DVB SI): each test injects one fault into a clean synthetic
 // stream, which carries NIT, SDT and EIT p/f every second and a TDT every 5 s.
 #include "core/analyzer.h"
+#include "core/si.h"
 #include "ts_builder.h"
 
 #include <doctest/doctest.h>
@@ -203,6 +204,40 @@ TEST_CASE("SI standard detection")
         CHECK(r->analyzer.siStandard() == SiStandard::Isdb);
         CHECK_FALSE(r->analyzer.priority3Active());
     }
+    SUBCASE("ISDB: EIT/NIT (shared with DVB) before the BIT don't make it DVB meanwhile")
+    {
+        // An unreferenced PID from the start would be 3.4a after 0.5 s if the stream
+        // were taken for DVB before the BIT at 1.2 s.
+        auto packets = stream(3000);
+        const Bytes junk = finishSection({0x80, 0xF0, 0x00, 0x00, 0x01, 0xC1, 0x00, 0x00});
+        for (int ms = 50; ms < 3000; ms += 100) putSection(packets, 0x0500, junk, ms);
+        putSection(packets, 0x0024, finishSection({0xC4, 0xF0, 0x00, 0x00, 0x01, 0xC1, 0x00, 0x00, 0xF0, 0x00}), 1200);
+        const auto r = run(packets);
+        CHECK(r->analyzer.siStandard() == SiStandard::Isdb);
+        CHECK(countPriority(r->analyzer, 3) == 0);
+        SUBCASE("without the BIT it is DVB, and 3.4a is reported")
+        {
+            auto dvb = stream(3000);
+            for (int ms = 50; ms < 3000; ms += 100) putSection(dvb, 0x0500, junk, ms);
+            const auto d = run(dvb);
+            CHECK(d->analyzer.siStandard() == SiStandard::Dvb);
+            CHECK(count(d->analyzer, Indicator::UnreferencedPid) == 1);
+        }
+    }
+    SUBCASE("ISDB: ISDB descriptors in the NIT")
+    {
+        const Bytes section = finishSection({0x40, 0xF0, 0x00, 0x00, 0x01, 0xC1, 0x00, 0x00, 0xF0, 0x04, 0xFE, 0x02,
+                                             0x03, 0x01, 0xF0, 0x00});
+        const auto parsed = parseNitSection(section);
+        REQUIRE(parsed);
+        CHECK(parsed->isdbDescriptors);
+        // The same tag under a DVB private_data_specifier is a DVB operator's own.
+        const Bytes dvb = finishSection({0x40, 0xF0, 0x00, 0x00, 0x01, 0xC1, 0x00, 0x00, 0xF0, 0x0A, 0x5F, 0x04, 0x00,
+                                         0x00, 0x00, 0x28, 0xFE, 0x02, 0x03, 0x01, 0xF0, 0x00});
+        const auto parsedDvb = parseNitSection(dvb);
+        REQUIRE(parsedDvb);
+        CHECK_FALSE(parsedDvb->isdbDescriptors);
+    }
 }
 
 TEST_CASE("Auto: DVB SI that appears late turns Priority 3 on, and missing tables are reported from then")
@@ -214,7 +249,7 @@ TEST_CASE("Auto: DVB SI that appears late turns Priority 3 on, and missing table
     const auto nit = only(r, Indicator::NitActualError);
     REQUIRE_FALSE(nit.empty());
     CHECK(sec(nit.front().time) >= 20.0); // not before the stream was known to be DVB
-    CHECK(sec(nit.front().time) < 21.0);  // but straight after: there was no NIT for 20 s
+    CHECK(sec(nit.front().time) < 22.0);  // but soon after (isdbGrace): there was no NIT for 20 s
     CHECK_FALSE(only(r, Indicator::SdtActualError).empty());
     CHECK(count(r->analyzer, Indicator::TdtError) == 0); // the TDT that arrived isn't missing
 }

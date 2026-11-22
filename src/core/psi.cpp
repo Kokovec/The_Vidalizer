@@ -254,6 +254,7 @@ AudioCoding audioCoding(const ElementaryStream& es)
     case 0x0F: return AudioCoding::AacAdts;
     case 0x11: return AudioCoding::AacLatm;
     case 0x1C: return AudioCoding::Other; // MPEG-4 audio without transport syntax
+    case 0x2D: case 0x2E: return AudioCoding::MpegH; // MHAS main / auxiliary
     case 0x81: return AudioCoding::Ac3;   // ATSC
     case 0x87: return AudioCoding::Eac3;  // ATSC
     case 0x06: break;
@@ -304,6 +305,7 @@ const char* audioCodingName(AudioCoding c)
     case AudioCoding::Ac4: return "AC-4";
     case AudioCoding::Opus: return "Opus";
     case AudioCoding::Smpte302m: return "SMPTE 302M";
+    case AudioCoding::MpegH: return "MPEG-H 3D Audio";
     case AudioCoding::Other: return "MPEG-4 audio";
     }
     return "?";
@@ -337,6 +339,8 @@ const char* streamTypeName(std::uint8_t t)
     case 0x1C: return "MPEG-4 audio";
     case 0x1B: return "H.264/AVC";
     case 0x24: return "H.265/HEVC";
+    case 0x2D: return "MPEG-H 3D Audio (MHAS main)";
+    case 0x2E: return "MPEG-H 3D Audio (MHAS auxiliary)";
     case 0x33: return "H.266/VVC";
     case 0x81: return "AC-3";
     case 0x86: return "SCTE-35";

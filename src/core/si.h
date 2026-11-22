@@ -27,6 +27,10 @@ struct Nit {
     std::uint8_t sectionNumber = 0, lastSectionNumber = 0;
     std::string name; // network_name_descriptor
     std::vector<NitTransportStream> transportStreams;
+    // ISDB descriptors (ARIB STD-B10: terrestrial delivery 0xFA, partial reception
+    // 0xFB, system management 0xFE, TS information 0xCD) not under a DVB
+    // private_data_specifier, which would make them a DVB operator's own.
+    bool isdbDescriptors = false;
 };
 
 // One NIT section (table_id 0x40 actual or 0x41 other). The CRC is not checked here.

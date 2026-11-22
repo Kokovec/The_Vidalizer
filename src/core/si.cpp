@@ -131,7 +131,14 @@ std::optional<Nit> parseNitSection(std::span<const std::uint8_t> s)
     const std::size_t netLen = read12(&s[i]);
     i += 2;
     if (i + netLen + 2 > end) return std::nullopt;
+    bool privateSpecifier = false; // in the current descriptor loop
+    auto noteIsdb = [&](std::uint8_t tag) {
+        if (tag == 0x5F) privateSpecifier = true;
+        else if (!privateSpecifier && (tag == 0xFA || tag == 0xFB || tag == 0xFE || tag == 0xCD))
+            nit.isdbDescriptors = true;
+    };
     forEachDescriptor(s.subspan(i, netLen), [&](std::uint8_t tag, std::span<const std::uint8_t> body) {
+        noteIsdb(tag);
         if (tag == 0x40) nit.name = dvbTextToUtf8(body); // network_name_descriptor
     });
     i += netLen;
@@ -145,7 +152,9 @@ std::optional<Nit> parseNitSection(std::span<const std::uint8_t> s)
         const std::size_t descLen = read12(&s[i + 4]);
         i += 6;
         if (i + descLen > loopEnd) break;
+        privateSpecifier = false;
         forEachDescriptor(s.subspan(i, descLen), [&](std::uint8_t tag, std::span<const std::uint8_t> body) {
+            noteIsdb(tag);
             if (ts.delivery.empty())
                 if (auto d = describeDeliveryDescriptor(tag, body)) ts.delivery = *d;
         });

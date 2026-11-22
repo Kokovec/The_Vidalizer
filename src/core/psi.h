@@ -87,7 +87,7 @@ bool isAudioStreamType(std::uint8_t streamType);
 // The audio coding of an elementary stream: from its stream_type, or for PES
 // private data (0x06, as DVB carries AC-3, E-AC-3, DTS, AC-4 and some AAC) from its
 // descriptors (EN 300 468 Annex D, or a registration descriptor).
-enum class AudioCoding : std::uint8_t { None, Mpeg, AacAdts, AacLatm, Ac3, Eac3, Dts, Ac4, Opus, Smpte302m, Other };
+enum class AudioCoding : std::uint8_t { None, Mpeg, AacAdts, AacLatm, Ac3, Eac3, Dts, Ac4, Opus, Smpte302m, MpegH, Other };
 AudioCoding audioCoding(const ElementaryStream& es);
 const char* audioCodingName(AudioCoding c); // "MPEG audio", "AAC", "AC-3", ...
 inline bool isAudioStream(const ElementaryStream& es) { return audioCoding(es) != AudioCoding::None; }
