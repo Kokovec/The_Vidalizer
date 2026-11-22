@@ -43,7 +43,10 @@ struct Snapshot {
     std::optional<core::Pid> networkPid;
 
     std::array<core::IndicatorStats, core::kIndicatorCount> indicators{};
-    bool priority3 = true; // the analysis checks DVB SI (TR 101 290 Priority 3)
+    core::Priority3Mode priority3 = core::Priority3Mode::Auto; // TR 101 290 Priority 3 (DVB SI) setting
+    bool priority3Active = false;                             // ... and whether it is being checked now
+    core::SiStandard siStandard = core::SiStandard::Unknown;
+    std::string siEvidence; // what siStandard rests on: "NIT, SDT, EIT, TDT/TOT"
     std::string timeBase;  // what stream time comes from: "PCR", "packet arrival time", an estimate
     std::vector<core::ActiveAlarm> activeAlarms;
     std::map<core::Pid, core::PidStats> pids;

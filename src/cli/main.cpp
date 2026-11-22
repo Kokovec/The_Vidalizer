@@ -48,7 +48,8 @@ void usage()
               "                      without it, files with no PCR use the rate between their TDT/TOT\n"
               "    --duration S      stop after S seconds (network inputs run until Ctrl+C otherwise)\n"
               "    --log FILE        append alarm raise/clear events to FILE as JSON lines\n"
-              "    --no-p3           skip TR 101 290 Priority 3 (DVB SI: NIT/SDT/EIT/TDT); for non-DVB streams\n"
+              "    --p3 MODE         TR 101 290 Priority 3 (DVB SI: NIT/SDT/EIT/TDT): auto (default: only\n"
+              "                      while the stream carries DVB SI), on or off. --no-p3 = --p3 off\n"
               "    --capture DIR     on each alarm raised, save 2 s before to 2 s after as a .ts clip in DIR\n"
               "                      (from the last video key frame up to 8 s earlier, so the video plays)\n"
               "    --quiet           don't print alarms live while analyzing\n"
@@ -145,6 +146,7 @@ void printReport(const Analyzer& a, std::size_t maxEvents, const std::string& ti
                 std::printf("Delivery      : %s\n", ts.delivery.c_str());
     }
     if (auto pid = a.clockPid()) std::printf("Clock PID     : 0x%04X\n", *pid);
+    std::printf("SI standard   : %s (%s)\n", siStandardName(a.siStandard()), a.siStandardEvidence().c_str());
 
     std::printf("\nPrograms (%zu)\n", a.programs().size());
     for (const auto& [num, prog] : a.programs()) {
@@ -211,8 +213,16 @@ void printReport(const Analyzer& a, std::size_t maxEvents, const std::string& ti
     }
 
     for (int priority = 1; priority <= 3; ++priority) {
-        if (priority == 3 && !a.options().priority3) {
-            std::puts("\nTR 101 290 Priority 3: not checked (--no-p3)");
+        if (priority == 3 && a.options().priority3 == Priority3Mode::Off) {
+            std::puts("\nTR 101 290 Priority 3: not checked (--p3 off)");
+            continue;
+        }
+        if (priority == 3 && !a.priority3Active()) {
+            const SiStandard s = a.siStandard();
+            const std::string why = s == SiStandard::None      ? "the stream carries no DVB SI (" + a.siStandardEvidence() + ")"
+                                    : s == SiStandard::Unknown ? std::string("not yet known whether the stream is DVB")
+                                                               : std::format("the stream is {}, not DVB", siStandardName(s));
+            std::printf("\nTR 101 290 Priority 3: not checked: %s (--p3 on checks it anyway)\n", why.c_str());
             continue;
         }
         std::printf("\nTR 101 290 Priority %d%s\n", priority, priority == 3 ? " (DVB SI)" : "");
@@ -258,7 +268,7 @@ int main(int argc, char** argv)
     bool quiet = false;
     const char* logPath = nullptr;
     const char* captureDir = nullptr;
-    bool noP3 = false;
+    Priority3Mode p3 = Priority3Mode::Auto;
     std::optional<double> bitrate;
     const char* path = nullptr;
     vid::logging::Options logOptions;
@@ -281,7 +291,16 @@ int main(int argc, char** argv)
         } else if (arg == "--bitrate" && i + 1 < argc) {
             bitrate = std::strtod(argv[++i], nullptr);
         } else if (arg == "--no-p3") {
-            noP3 = true;
+            p3 = Priority3Mode::Off;
+        } else if (arg == "--p3" && i + 1 < argc) {
+            const std::string_view m = argv[++i];
+            if (m == "auto") p3 = Priority3Mode::Auto;
+            else if (m == "on") p3 = Priority3Mode::On;
+            else if (m == "off") p3 = Priority3Mode::Off;
+            else {
+                std::fprintf(stderr, "--p3: expected auto, on or off, not \"%s\"\n", argv[i]);
+                return 2;
+            }
         } else if (arg == "--capture" && i + 1 < argc) {
             captureDir = argv[++i];
         } else if (arg == "--events" && i + 1 < argc) {
@@ -349,7 +368,7 @@ int main(int argc, char** argv)
             std::fprintf(stderr, "No PCR or TDT/TOT: stream time can't be measured, so timing checks and bitrates\n"
                                  "are off. Give the bitrate with --bitrate BPS.\n");
     }
-    analyzerOptions.priority3 = !noP3;
+    analyzerOptions.priority3 = p3;
     Analyzer analyzer(analyzerOptions);
     std::optional<ErrorCapture> capture;
     if (captureDir) {
@@ -432,6 +451,7 @@ int main(int argc, char** argv)
         if (!input.open(path, &error)) return 1; // already logged as an error
         if (!quiet) std::puts("Alarms:");
         runFile(input, analyzer, runOptions, &g_stop);
+        if (!g_stop) analyzer.endOfInput(); // read to the end
     }
 
     if (capture) {

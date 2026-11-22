@@ -87,4 +87,15 @@ std::optional<IpMacTable> parseIntSection(std::span<const std::uint8_t> section)
 
 std::string describeTimeSlice(const IntTimeSlice& t); // "time slicing, MPE-FEC RS(255,191,64), 2048 kbit frame, ..."
 
+// The service information standard a stream follows, judged from the tables it
+// carries (never from what's missing alone).
+enum class SiStandard : std::uint8_t {
+    Unknown, // no evidence yet, and not long enough to say there is none
+    Dvb,     // NIT, EIT, TDT/TOT or RST (an SDT alone doesn't count: ffmpeg writes one)
+    Atsc,    // PSIP on PID 0x1FFB, or a "GA94" registration descriptor in a PMT
+    Isdb,    // ISDB/ARIB: a BIT on PID 0x0024 (ISDB also carries DVB-style NIT/SDT/EIT)
+    None,    // no DVB, ATSC or ISDB service information
+};
+const char* siStandardName(SiStandard s); // "DVB", "ATSC", "ISDB", "none", "not yet known"
+
 } // namespace vid::core

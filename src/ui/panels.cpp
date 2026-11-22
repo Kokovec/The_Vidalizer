@@ -475,6 +475,10 @@ void App::drawOverviewPanel()
                               "between the first and last TDT/TOT (UTC, 1 s resolution). Network inputs use\n"
                               "packet arrival time. Without any, timing checks and bitrates are off.");
         if (snap_.clockPid) row("Clock PID", pidText(snap_.clockPid));
+        row("SI standard", std::format("{} ({})", core::siStandardName(snap_.siStandard), snap_.siEvidence));
+        ImGui::SetItemTooltip("Judged from the tables the stream carries: DVB (NIT, EIT, TDT/TOT or RST; an SDT\n"
+                              "alone doesn't count), ATSC (PSIP on PID 0x1FFB, or a GA94 registration), ISDB\n"
+                              "(BIT on PID 0x0024), or none of them after 10 s.");
         if (snap_.dvbNetwork) {
             const auto& net = *snap_.dvbNetwork;
             row("Network", std::format("{} (id {}, NIT v{})", net.name.empty() ? "(no name)" : net.name, net.networkId,
@@ -614,18 +618,32 @@ void App::drawTr101290Panel()
         static const char* kIds[] = {"", "p1", "p2", "p3"};
         ImGui::SeparatorText(kTitles[priority]);
         if (priority == 3) {
-            ImGui::Checkbox("Check DVB SI", &priority3_);
+            static const char* kModes[] = {"Auto (DVB streams only)", "On", "Off"};
+            int mode = static_cast<int>(priority3_);
+            ImGui::SetNextItemWidth(ImGui::GetFontSize() * 13);
+            if (ImGui::Combo("Check DVB SI", &mode, kModes, IM_ARRAYSIZE(kModes)))
+                priority3_ = static_cast<core::Priority3Mode>(mode);
             ImGui::SetItemTooltip("NIT, SDT, EIT and TDT presence and timing, and unreferenced PIDs.\n"
-                                  "Turn off for non-DVB streams (ATSC, or plain ffmpeg output, which has\n"
-                                  "an SDT but no NIT/EIT/TDT): they fail these checks throughout.\n"
+                                  "Non-DVB streams (ATSC, or plain ffmpeg output, which has an SDT but no\n"
+                                  "NIT/EIT/TDT) would fail these checks throughout.\n"
+                                  "Auto: checked once the stream is seen to carry DVB SI (a NIT, EIT, TDT/TOT\n"
+                                  "or RST); not for ATSC, ISDB or streams without DVB SI.\n"
                                   "Applies to the next analysis started. Not covered: 3.3, 3.9 and 3.10\n"
                                   "(they need a T-STD buffer model).");
             if (priority3_ != snap_.priority3) {
                 ImGui::SameLine();
                 ImGui::TextDisabled("(from the next analysis)");
             }
-            if (!snap_.priority3) {
-                ImGui::TextDisabled("Not checked in this analysis.");
+            if (!snap_.priority3Active) {
+                if (snap_.priority3 == core::Priority3Mode::Off)
+                    ImGui::TextDisabled("Not checked in this analysis.");
+                else if (snap_.siStandard == core::SiStandard::Unknown)
+                    ImGui::TextDisabled("Waiting to see whether the stream carries DVB SI...");
+                else if (snap_.siStandard == core::SiStandard::None)
+                    ImGui::TextDisabled("Not checked: the stream carries no DVB SI (%s).", snap_.siEvidence.c_str());
+                else
+                    ImGui::TextDisabled("Not checked: the stream is %s (%s), not DVB.",
+                                        core::siStandardName(snap_.siStandard), snap_.siEvidence.c_str());
                 continue;
             }
         }

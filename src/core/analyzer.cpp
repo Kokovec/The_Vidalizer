@@ -139,6 +139,7 @@ void Analyzer::onPacket(std::span<const std::uint8_t> raw)
     }
     if (!started_) {
         started_ = true;
+        startTime_ = now_;
         windowStart_ = now_;
         patDeadline_ = now_ + options_.patInterval;
         nextTimerCheck_ = now_;
@@ -167,7 +168,8 @@ void Analyzer::onPacket(std::span<const std::uint8_t> raw)
     }
 
     // 3.4a: a PID the PAT/PMTs/CAT don't refer to (0x0000-0x001F are reserved for PSI/SI).
-    if (options_.priority3 && p.pid >= 0x0020 && p.pid != kNullPid && p.pid != 0x1FFB && !referenced_[p.pid])
+    if (options_.priority3 != Priority3Mode::Off && p.pid >= 0x0020 && p.pid != kNullPid && p.pid != 0x1FFB &&
+        !referenced_[p.pid])
         unreferenced_.try_emplace(p.pid, now_ + options_.unreferencedTimeout);
 
     auto [statsIt, inserted] = pidStats_.try_emplace(p.pid);
@@ -271,11 +273,103 @@ Analyzer::CcResult Analyzer::checkContinuity(const TsPacket& p, PidState& st, Pi
 // PSI (1.3, 1.5)
 // ---------------------------------------------------------------------------
 
-// 2.2 covers the CAT, PAT, PMT, NIT, EIT, BAT, SDT and TOT.
+// 2.2 covers the CAT, PAT, PMT, NIT, EIT, BAT, SDT and TOT. ATSC PSIP (0x1FFB) and the
+// ISDB BIT (0x0024) are read only to tell the SI standard.
+constexpr Pid kAtscPsipPid = 0x1FFB;
+constexpr Pid kIsdbBitPid = 0x0024;
+
 bool Analyzer::isSectionPid(Pid pid) const
 {
     return pid == kPatPid || pid == kCatPid || isPmtPid(pid) || pid == 0x0010 || pid == 0x0011 || pid == 0x0012 ||
-           pid == 0x0013 || pid == 0x0014 || (networkPid_ && pid == *networkPid_) || intPids_.contains(pid);
+           pid == 0x0013 || pid == 0x0014 || pid == kAtscPsipPid || pid == kIsdbBitPid ||
+           (networkPid_ && pid == *networkPid_) || intPids_.contains(pid);
+}
+
+void Analyzer::noteStandard(Pid pid, std::uint8_t tid)
+{
+    auto& e = evidence_;
+    if (pid == nitPid() && (tid == 0x40 || tid == 0x41)) e.nit = true;
+    else if (pid == 0x0011 && (tid == 0x42 || tid == 0x46)) e.sdt = true;
+    else if (pid == 0x0012 && tid >= 0x4E && tid <= 0x6F) e.eit = true;
+    else if (pid == 0x0013 && tid == 0x71) e.rst = true;
+    else if (pid == 0x0014 && (tid == 0x70 || tid == 0x73)) e.time = true;
+    else if (pid == kAtscPsipPid && tid >= 0xC7 && tid <= 0xCD) e.psip = true; // MGT, VCT, RRT, EIT, ETT, STT
+    else if (pid == kIsdbBitPid && tid == 0xC4) e.bit = true;
+}
+
+SiStandard Analyzer::siStandard() const
+{
+    const auto& e = evidence_;
+    if (e.psip || e.ga94) return SiStandard::Atsc;
+    if (e.bit) return SiStandard::Isdb;
+    if (e.nit || e.eit || e.time || e.rst) return SiStandard::Dvb;
+    if (inputEnded_ || (started_ && now_ - startTime_ >= options_.standardDecideAfter)) return SiStandard::None;
+    return SiStandard::Unknown;
+}
+
+void Analyzer::endOfInput()
+{
+    inputEnded_ = true;
+    logStandard();
+}
+
+void Analyzer::logStandard()
+{
+    const SiStandard s = siStandard();
+    if (s == loggedStandard_) return;
+    loggedStandard_ = s;
+    coreLog()->info("SI standard: {} ({}) at {:.3f} s{}", siStandardName(s), siStandardEvidence(),
+                    std::chrono::duration<double>(now_).count(),
+                    options_.priority3 != Priority3Mode::Auto ? ""
+                    : s == SiStandard::Dvb                    ? "; checking Priority 3"
+                                                              : "; not checking Priority 3");
+}
+
+std::string Analyzer::siStandardEvidence() const
+{
+    const auto& e = evidence_;
+    std::vector<const char*> parts;
+    switch (siStandard()) {
+    case SiStandard::Atsc:
+        if (e.psip) parts.push_back("PSIP on PID 0x1FFB");
+        if (e.ga94) parts.push_back("GA94 registration in a PMT");
+        break;
+    case SiStandard::Isdb: parts.push_back("BIT on PID 0x0024"); break;
+    case SiStandard::Dvb:
+        if (e.nit) parts.push_back("NIT");
+        if (e.sdt) parts.push_back("SDT");
+        if (e.eit) parts.push_back("EIT");
+        if (e.rst) parts.push_back("RST");
+        if (e.time) parts.push_back("TDT/TOT");
+        break;
+    case SiStandard::None:
+    case SiStandard::Unknown:
+        parts.push_back(e.sdt ? "SDT only" : "no SI tables");
+        break;
+    }
+    std::string s;
+    for (const char* p : parts) s += (s.empty() ? "" : ", ") + std::string(p);
+    return s;
+}
+
+bool Analyzer::priority3Active() const
+{
+    switch (options_.priority3) {
+    case Priority3Mode::On: return true;
+    case Priority3Mode::Off: return false;
+    case Priority3Mode::Auto: break;
+    }
+    return siStandard() == SiStandard::Dvb;
+}
+
+const char* priority3ModeName(Priority3Mode m)
+{
+    switch (m) {
+    case Priority3Mode::On: return "on";
+    case Priority3Mode::Off: return "off";
+    case Priority3Mode::Auto: break;
+    }
+    return "auto";
 }
 
 void Analyzer::onSection(Pid pid, std::span<const std::uint8_t> section)
@@ -286,12 +380,15 @@ void Analyzer::onSection(Pid pid, std::span<const std::uint8_t> section)
     // short-form. The TDT (0x70) has none, nor does the stuffing table (0x72), whose
     // bytes are arbitrary even when section_syntax_indicator is set.
     const bool hasCrc = h->tableId != 0x72 && (h->syntaxIndicator || h->tableId == 0x73);
+    const bool foreign = pid == kAtscPsipPid || pid == kIsdbBitPid; // read only to tell the standard
     if (hasCrc && !sectionCrcValid(section)) { // the section is not used
         ++pidStats_[pid].crcErrors;
-        if (!intPids_.contains(pid)) // 2.2 covers PSI/SI tables, not the INT
+        if (!intPids_.contains(pid) && !foreign) // 2.2 covers PSI/SI tables, not the INT or PSIP
             raise(Indicator::CrcError, pid, std::format("CRC error in a section with table_id 0x{:02X}", h->tableId));
         return;
     }
+    noteStandard(pid, h->tableId);
+    if (foreign) return;
 
     // IP/MAC Notification Table (EN 301 192) on a PID the PMTs mark as INT.
     if (intPids_.contains(pid)) {
@@ -353,9 +450,11 @@ void Analyzer::onSection(Pid pid, std::span<const std::uint8_t> section)
         }
     }
 
-    // Priority 3: DVB SI (NIT, SDT/BAT, EIT, RST, TDT/TOT).
+    // Priority 3: DVB SI (NIT, SDT/BAT, EIT, RST, TDT/TOT). In Auto the bookkeeping runs
+    // before the stream is known to be DVB (its errors aren't reported until then), so
+    // tables seen meanwhile aren't later reported missing.
     if (pid != kPatPid && !isPmtPid(pid)) {
-        if (options_.priority3) checkSi(pid, *h);
+        if (options_.priority3 != Priority3Mode::Off) checkSi(pid, *h);
         return;
     }
 
@@ -446,6 +545,20 @@ void Analyzer::handlePmt(Pid pid, std::span<const std::uint8_t> section)
                     stored.programNumber, pid, stored.pcrPid, stored.streams.size());
     for (const auto& es : stored.streams)
         coreLog()->debug("  PID {:#06x}  type {:#04x}  {}", es.pid, es.streamType, streamTypeName(es.streamType));
+    // ATSC: a registration_descriptor (tag 0x05) with format_identifier "GA94".
+    auto ga94 = [](std::span<const std::uint8_t> d) {
+        for (std::size_t i = 0; i + 2 <= d.size();) {
+            const std::size_t len = d[i + 1];
+            if (i + 2 + len > d.size()) break;
+            if (d[i] == 0x05 && len >= 4 && d[i + 2] == 'G' && d[i + 3] == 'A' && d[i + 4] == '9' && d[i + 5] == '4')
+                return true;
+            i += 2 + len;
+        }
+        return false;
+    };
+    if (ga94(stored.programDescriptors) ||
+        std::any_of(stored.streams.begin(), stored.streams.end(), [&](const auto& s) { return ga94(s.descriptors); }))
+        evidence_.ga94 = true;
     rebuildPidDeadlines();
 }
 
@@ -878,7 +991,8 @@ void Analyzer::checkTimers()
             deadline = now_ + options_.ptsInterval;
         }
     }
-    if (options_.priority3) checkPriority3Timers();
+    if (options_.priority3 != Priority3Mode::Off) checkPriority3Timers();
+    logStandard();
     expireAlarms();
 }
 
@@ -901,6 +1015,10 @@ void Analyzer::updateBitrates()
 
 void Analyzer::raise(Indicator i, std::optional<Pid> pid, std::string detail, ErrorKind kind)
 {
+    // Priority 3 in Auto before the stream is known to be DVB (or not DVB at all): not
+    // reported. Timeouts repeat once per interval, so a table still missing once the
+    // stream turns out to be DVB is reported then.
+    if (info(i).priority == 3 && !priority3Active()) return;
     auto& s = indicators_[static_cast<std::size_t>(i)];
     ++s.count;
     s.lastTime = now_;

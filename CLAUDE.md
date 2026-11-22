@@ -11,7 +11,7 @@ build\debug\vidalizer.exe [file.ts | udp://... | srt://...]  # GUI
 build\debug\vidalizer-cli.exe [options] file.ts | udp://[src@]addr:port[?iface=IP&encap=auto|udp|rtp] | rtp://... | srt://...
 #   srt://host:port (caller) | srt://[bind_ip]:port (listener)
 #     [?mode=caller|listener&streamid=&passphrase=&pbkeylen=16|24|32&latency=MS&adapter=IP&timeout=MS]
-#   options: --realtime --bitrate BPS --duration S --log alarms.jsonl --capture DIR --no-p3 --quiet --events N --interfaces -v|-vv --diag-log FILE
+#   options: --realtime --bitrate BPS --duration S --log alarms.jsonl --capture DIR --p3 auto|on|off (--no-p3 = off) --quiet --events N --interfaces -v|-vv --diag-log FILE
 ```
 Release: use the `mingw-release` preset (output in `build\release`).
 The first build of each preset also builds FFmpeg (a few minutes); it needs MSYS2's `make`, `nasm` (`mingw-w64-x86_64-nasm`) and `diffutils`.
@@ -113,7 +113,9 @@ Streaming video analyzer with a GUI:
   - 2.4: least-squares fit of PCR against packet position over the last 1 s (>= 10 PCRs); the newest PCR's distance from the line is its error (limit 500 ns). Only judged when every interval's rate is within 2% of the fit (constant bitrate); VBR streams are "not measured", shown grey "n/a (VBR)" in the GUI.
   - 2.5: video/audio PIDs from the PMTs (`isVideoStreamType`, `isAudioStreamType`; not 0x06 private data). Timed from the PID's first PES start; raised only while the PID is flowing (seen in the last 350 ms), so a stopped PID is left to 1.6. Scrambled PES starts reset the timer (the PTS can't be read).
   - 2.6: scrambled packets while no CAT has been seen (raised at most once a second, a condition cleared by a CAT), or a table_id other than 0x01 on PID 0x0001.
-  - Priority 3 (DVB SI), on unless `AnalyzerOptions::priority3` is off (GUI checkbox in the TR 101 290 panel, CLI `--no-p3`). Not implemented: 3.3, 3.9, 3.10 (T-STD buffer model).
+  - Priority 3 (DVB SI): `AnalyzerOptions::priority3` is Auto (default), On or Off (GUI combo in the TR 101 290 panel, CLI `--p3`). Not implemented: 3.3, 3.9, 3.10 (T-STD buffer model).
+    - SI standard (`Analyzer::siStandard()`, shown in Overview and the CLI report), from positive evidence only: ATSC (PSIP table 0xC7-0xCD on PID 0x1FFB, or a "GA94" registration descriptor in a PMT) wins, then ISDB (BIT 0xC4 on PID 0x0024), then DVB (NIT, EIT, TDT/TOT or RST; an SDT alone doesn't count: ffmpeg writes one). With none of them it is Unknown until 10 s of stream time (`standardDecideAfter`) or the end of a file (`endOfInput()`, called by Session and the CLI when a file was read to its end), then None.
+    - Auto: the P3 bookkeeping (table arrivals, deadlines) always runs, but `raise()` drops P3 errors while the stream isn't DVB. So tables seen before DVB is confirmed aren't later reported missing, and a table still missing then is reported at its next timeout (they repeat once per interval). PSIP and BIT sections are read only for detection: no 2.2 for them.
     - EIT p/f actual (3.6a absence) is only required when the SDT actual announces it (EIT_present_following_flag) for some service; DVB-H data multiplexes and ffmpeg output set it to 0. Without an SDT, 3.5a reports the gap instead.
     - Presence: NIT_actual (0x40) 10 s, SDT_actual (0x42) 2 s, EIT p/f actual (0x4E) 2 s, TDT (0x70) 30 s, timed from the start (condition alarms on the NIT PID / 0x11 / 0x12 / 0x14). NIT/SDT/EIT "other" (0x41/0x46/0x4F) are timed only once seen.
     - Wrong table_id on an SI PID goes to that PID's indicator (NIT: 0x40/0x41; 0x11: 0x42/0x46/0x4A; 0x12: 0x4E–0x6F; 0x13: 0x71; 0x14: 0x70/0x73; 0x72 stuffing allowed everywhere).

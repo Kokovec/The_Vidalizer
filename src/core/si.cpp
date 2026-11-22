@@ -249,4 +249,16 @@ std::string describeTimeSlice(const IntTimeSlice& t)
     return s;
 }
 
+const char* siStandardName(SiStandard s)
+{
+    switch (s) {
+    case SiStandard::Dvb: return "DVB";
+    case SiStandard::Atsc: return "ATSC";
+    case SiStandard::Isdb: return "ISDB";
+    case SiStandard::None: return "none";
+    case SiStandard::Unknown: break;
+    }
+    return "not yet known";
+}
+
 } // namespace vid::core

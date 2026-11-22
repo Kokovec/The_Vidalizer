@@ -69,7 +69,7 @@ TEST_CASE("the analyzer keeps service names from the SDT actual, and labels PIDs
     SUBCASE("with priority 3 off too")
     {
         AnalyzerOptions o;
-        o.priority3 = false;
+        o.priority3 = Priority3Mode::Off;
         Analyzer b(o);
         b.feed(flatten(makeStream(spec)));
         CHECK(b.services().size() == 2);

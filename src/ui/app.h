@@ -108,7 +108,7 @@ private:
     bool videoDrained_ = false; // endOfStream() sent for the finished file
 
     // TR 101 290 Priority 3 (DVB SI) for the next analysis
-    bool priority3_ = true;
+    core::Priority3Mode priority3_ = core::Priority3Mode::Auto;
 
     // Error capture
     bool captureEnabled_ = true;

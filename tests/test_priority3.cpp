@@ -104,12 +104,14 @@ TEST_CASE("Priority 3: a stream with full DVB SI raises nothing")
     CHECK(countPriority(r->analyzer, 1) == 0);
 }
 
-TEST_CASE("Priority 3 on a stream without DVB SI, and turned off")
+TEST_CASE("Priority 3 on a stream without DVB SI: on, off, auto")
 {
     const auto packets = stream(35000, false);
     SUBCASE("on: every missing table is reported")
     {
-        const auto r = run(packets);
+        AnalyzerOptions o;
+        o.priority3 = Priority3Mode::On;
+        const auto r = run(packets, o);
         CHECK(only(r, Indicator::SdtActualError).front().detail == "no SDT_actual (table_id 0x42) for more than 2 s");
         CHECK(sec(only(r, Indicator::SdtActualError).front().time) == doctest::Approx(2.0).epsilon(0.01));
         CHECK(count(r->analyzer, Indicator::EitActualError) == 0); // no SDT to announce an EIT: 3.5a reports it
@@ -123,10 +125,98 @@ TEST_CASE("Priority 3 on a stream without DVB SI, and turned off")
     SUBCASE("off")
     {
         AnalyzerOptions o;
-        o.priority3 = false;
+        o.priority3 = Priority3Mode::Off;
         const auto r = run(packets, o);
         CHECK(countPriority(r->analyzer, 3) == 0);
     }
+    SUBCASE("auto (the default): not DVB, so not checked")
+    {
+        const auto r = run(packets);
+        CHECK(countPriority(r->analyzer, 3) == 0);
+        CHECK(r->analyzer.siStandard() == SiStandard::None);
+        CHECK(r->analyzer.siStandardEvidence() == "no SI tables");
+        CHECK_FALSE(r->analyzer.priority3Active());
+    }
+}
+
+TEST_CASE("SI standard detection")
+{
+    SUBCASE("DVB: undecided until a NIT/EIT/TDT arrives, then DVB")
+    {
+        Analyzer a;
+        CHECK(a.siStandard() == SiStandard::Unknown);
+        a.feed(flatten(stream(3000)));
+        CHECK(a.siStandard() == SiStandard::Dvb);
+        CHECK(a.siStandardEvidence() == "NIT, SDT, EIT, TDT/TOT");
+        CHECK(a.priority3Active());
+    }
+    SUBCASE("no SI: unknown for the first 10 s, then none")
+    {
+        Analyzer early;
+        early.feed(flatten(stream(5000, false)));
+        CHECK(early.siStandard() == SiStandard::Unknown);
+        early.endOfInput(); // a 5 s file read to its end: none
+        CHECK(early.siStandard() == SiStandard::None);
+        Analyzer late;
+        late.feed(flatten(stream(12000, false)));
+        CHECK(late.siStandard() == SiStandard::None);
+    }
+    SUBCASE("an SDT alone (as ffmpeg writes) isn't DVB")
+    {
+        auto packets = stream(15000, false);
+        const Bytes sdt = makeSdt(1, 1, {1});
+        for (int ms = 100; ms < 15000; ms += 1000) putSection(packets, 0x0011, sdt, ms);
+        const auto r = run(packets);
+        CHECK(r->analyzer.siStandard() == SiStandard::None);
+        CHECK(r->analyzer.siStandardEvidence() == "SDT only");
+        CHECK(countPriority(r->analyzer, 3) == 0);
+        CHECK(r->analyzer.services().size() == 1); // still read for the service names
+    }
+    SUBCASE("ATSC: PSIP on PID 0x1FFB wins over DVB tables")
+    {
+        auto packets = stream(15000); // with DVB SI
+        const Bytes mgt = finishSection({0xC7, 0xF0, 0x00, 0x00, 0x00, 0xC1, 0x00, 0x00, 0x00, 0x00, 0x00, 0xF0, 0x00});
+        putSection(packets, 0x1FFB, mgt, 500);
+        dropPid(packets, 0x0014, 0, 15000); // no TDT: would be a 3.8 error if Priority 3 were checked
+        const auto r = run(packets);
+        CHECK(r->analyzer.siStandard() == SiStandard::Atsc);
+        CHECK(r->analyzer.siStandardEvidence() == "PSIP on PID 0x1FFB");
+        CHECK(countPriority(r->analyzer, 3) == 0);
+        CHECK(count(r->analyzer, Indicator::CrcError) == 0);
+    }
+    SUBCASE("ATSC: GA94 registration descriptor in a PMT")
+    {
+        auto packets = stream(2000, false);
+        // PMT v1 for program 1 with a registration_descriptor "GA94" in its program info.
+        const Bytes pmt = finishSection({0x02, 0xB0, 0x00, 0x00, 0x01, 0xC3, 0x00, 0x00, 0xE1, 0x01, 0xF0, 0x06, 0x05,
+                                         0x04, 'G', 'A', '9', '4', 0x1B, 0xE1, 0x01, 0xF0, 0x00});
+        putSection(packets, 0x0100, pmt, 500);
+        const auto r = run(packets);
+        CHECK(r->analyzer.siStandard() == SiStandard::Atsc);
+        CHECK(r->analyzer.siStandardEvidence() == "GA94 registration in a PMT");
+    }
+    SUBCASE("ISDB: a BIT on PID 0x0024")
+    {
+        auto packets = stream(3000);
+        putSection(packets, 0x0024, finishSection({0xC4, 0xF0, 0x00, 0x00, 0x01, 0xC1, 0x00, 0x00, 0xF0, 0x00}), 500);
+        const auto r = run(packets);
+        CHECK(r->analyzer.siStandard() == SiStandard::Isdb);
+        CHECK_FALSE(r->analyzer.priority3Active());
+    }
+}
+
+TEST_CASE("Auto: DVB SI that appears late turns Priority 3 on, and missing tables are reported from then")
+{
+    auto packets = stream(35000, false);
+    putSection(packets, 0x0014, makeTdt(), 20000); // a TDT at 20 s: the stream is DVB
+    const auto r = run(packets);
+    CHECK(r->analyzer.siStandard() == SiStandard::Dvb);
+    const auto nit = only(r, Indicator::NitActualError);
+    REQUIRE_FALSE(nit.empty());
+    CHECK(sec(nit.front().time) >= 20.0); // not before the stream was known to be DVB
+    CHECK(sec(nit.front().time) < 21.0);  // but straight after: there was no NIT for 20 s
+    CHECK_FALSE(only(r, Indicator::SdtActualError).empty());
+    CHECK(count(r->analyzer, Indicator::TdtError) == 0); // the TDT that arrived isn't missing
 }
 
 TEST_CASE("3.1 NIT: wrong table_id, sections too close, NIT_other gone")

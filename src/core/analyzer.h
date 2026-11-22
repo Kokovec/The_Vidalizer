@@ -28,6 +28,9 @@ enum class ClockSource {
     PacketRate, // packet position / packetRate: files without PCR (rate from TDT/TOT, or given)
 };
 
+enum class Priority3Mode : std::uint8_t { Auto, On, Off };
+const char* priority3ModeName(Priority3Mode m); // "auto", "on", "off"
+
 struct AnalyzerOptions {
     ClockSource clock = ClockSource::Pcr;
     double packetRate = 0.0; // packets per second, for ClockSource::PacketRate
@@ -39,9 +42,11 @@ struct AnalyzerOptions {
     Time pcrAccuracy = 500ns;           // 2.4: max PCR error (constant-bitrate streams)
     Time ptsInterval = 700ms;           // 2.5: max gap between PTSs on a video/audio PID
 
-    // Priority 3: DVB SI. Turn off for non-DVB streams (ATSC, plain ffmpeg output),
-    // which don't carry NIT/EIT/TDT and would fail these checks throughout.
-    bool priority3 = true;
+    // Priority 3: DVB SI. Non-DVB streams (ATSC, plain ffmpeg output) don't carry
+    // NIT/EIT/TDT and would fail these checks throughout. Auto checks them only while
+    // the stream is judged DVB (siStandard()).
+    Priority3Mode priority3 = Priority3Mode::Auto;
+    Time standardDecideAfter = 10s; // no DVB/ATSC/ISDB tables for this long: SiStandard::None
     Time siMinInterval = 25ms;          // 3.1/3.5/3.6/3.7/3.8: the same section again sooner is an error
     Time nitInterval = 10s;             // 3.1a/b
     Time sdtActualInterval = 2s;        // 3.5a
@@ -95,6 +100,10 @@ public:
     // Raw bytes from any input. `arrival` is used only with ClockSource::Arrival.
     void feed(std::span<const std::uint8_t> bytes, Time arrival = Time{0});
 
+    // The whole input has been fed (a file read to its end): conclusions that wait for
+    // more data become final (a stream with no SI tables at all is SiStandard::None).
+    void endOfInput();
+
     // ClockSource::Arrival only: let time pass without data, so timeouts (PAT, PMT,
     // PID) and bitrates still update when a live input goes quiet. No-op otherwise
     // or before the first packet.
@@ -135,6 +144,13 @@ public:
     // IP/MAC Notification Tables, from PIDs the PMTs mark as INT (data_broadcast_id 0x000B),
     // one per PID and platform, sections merged.
     std::vector<IpMacTable> ipMacTables() const;
+
+    // The SI standard, from the tables seen so far, and what it rests on
+    // ("NIT, EIT, TDT/TOT"; "PSIP on PID 0x1FFB"; "SDT only"; ...).
+    SiStandard siStandard() const;
+    std::string siStandardEvidence() const;
+    // Priority 3 errors are reported: On, or Auto while the stream is DVB.
+    bool priority3Active() const;
 
 private:
     struct PidState {
@@ -236,6 +252,19 @@ private:
     std::uint64_t psiVersion_ = 0;
     std::map<std::uint16_t, SdtService> services_;
     std::optional<NetworkInfo> network_;
+
+    // SI standard evidence (siStandard()).
+    struct StandardEvidence {
+        bool nit = false, eit = false, time = false, rst = false; // DVB
+        bool sdt = false;                                          // not decisive alone
+        bool psip = false, ga94 = false;                           // ATSC
+        bool bit = false;                                          // ISDB
+    } evidence_;
+    Time startTime_{0};
+    SiStandard loggedStandard_ = SiStandard::Unknown;
+    bool inputEnded_ = false;
+    void noteStandard(Pid pid, std::uint8_t tableId);
+    void logStandard(); // logs siStandard() when it changes
     std::set<Pid> intPids_;                                                     // INT PIDs from the PMTs
     std::map<std::tuple<Pid, std::uint32_t, std::uint8_t>, IpMacTable> intSections_; // (PID, platform, section)
     struct PendingPat {

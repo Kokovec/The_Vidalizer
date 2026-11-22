@@ -187,6 +187,10 @@ void Session::runFile(std::unique_ptr<core::FileInput> input, core::FileRunOptio
             return analyzer_->now();
         },
         options, &stop_);
+    if (!stop_.load()) { // read to the end
+        std::lock_guard lock(mutex_);
+        analyzer_->endOfInput();
+    }
     finishCapture();
 
     const bool stopped = stop_.load();
@@ -326,6 +330,9 @@ Snapshot Session::snapshot() const
     s.networkPid = a.networkPid();
     for (std::size_t i = 0; i < core::kIndicatorCount; ++i) s.indicators[i] = a.indicator(static_cast<core::Indicator>(i));
     s.priority3 = a.options().priority3;
+    s.priority3Active = a.priority3Active();
+    s.siStandard = a.siStandard();
+    s.siEvidence = a.siStandardEvidence();
     s.timeBase = timeBase_;
     s.activeAlarms = a.activeAlarms();
     s.pids = a.pids();
