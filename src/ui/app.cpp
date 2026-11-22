@@ -133,9 +133,10 @@ bool App::init()
     // file read in milliseconds still gets its video decoded.
     session_.setPacketTap([this](std::span<const std::uint8_t> packet, core::Pid pid, std::uint8_t streamType,
                                  core::Time) {
-        if (videoAuto_.load(std::memory_order_relaxed) && !video_.pid() &&
-            video::codecForStreamType(streamType) != video::Codec::None)
-            video_.start(pid, streamType);
+        if (!video_.pid() && video::codecForStreamType(streamType) != video::Codec::None) {
+            const int wanted = videoWanted_.load(std::memory_order_relaxed);
+            if (wanted < 0 || wanted == pid) video_.start(pid, streamType);
+        }
         video_.pushPacket(packet, pid);
     });
     return true;
@@ -412,12 +413,14 @@ void App::startAnalysis()
     rerunNoCapture_ = false;
     const bool capture = allowed;
     // The video starts over with the new input (stop the old input first: its
-    // thread could otherwise restart the decoder).
+    // thread could otherwise restart the decoder). A re-run of the same source keeps
+    // the chosen video PID; a new source goes back to Auto.
+    const bool sameSource = fieldsMatchLastRun();
     session_.stop();
     video_.stop();
     videoActive_.reset();
-    videoPid_.reset();
-    videoAuto_ = true;
+    if (!sameSource) videoPid_.reset();
+    videoWanted_ = videoPid_ ? static_cast<int>(*videoPid_) : -1;
     havePicture_ = false;
     videoDrained_ = false;
     if (sourceType_ == SourceType::File) {
@@ -556,7 +559,7 @@ void App::updateVideo()
         }
         if (choice) break;
     }
-    videoAuto_ = !videoPid_;
+    videoWanted_ = videoPid_ ? static_cast<int>(*videoPid_) : -1;
     if (choice) {
         // In Auto the packet tap has usually started it already; (re)start only for
         // a different PID or stream type (a manual choice, or a new PMT).

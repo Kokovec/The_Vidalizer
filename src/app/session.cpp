@@ -355,7 +355,6 @@ void Session::drainClips(std::vector<core::CaptureClip>& out)
     std::lock_guard lock(mutex_);
     out.insert(out.end(), std::make_move_iterator(pendingClips_.begin()), std::make_move_iterator(pendingClips_.end()));
     pendingClips_.clear();
-    pendingErrors_.clear();
 }
 
 void Session::drainBitrateSamples(std::vector<BitrateSample>& out)

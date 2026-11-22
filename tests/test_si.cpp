@@ -173,6 +173,8 @@ TEST_CASE("Session hands every error occurrence to the GUI, not just alarm chang
     REQUIRE(session.startFile(path, {}));
     while (session.state() == app::SessionState::Running) std::this_thread::sleep_for(5ms);
 
+    std::vector<CaptureClip> clips; // the GUI drains clips first: that mustn't drop errors
+    session.drainClips(clips);
     std::vector<ErrorEvent> errors;
     session.drainErrors(errors);
     std::vector<AlarmEvent> alarms;

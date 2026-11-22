@@ -131,6 +131,11 @@ void Analyzer::onPacket(std::span<const std::uint8_t> raw)
     if (!clockLogged_ && options_.clock == ClockSource::Pcr && pcrClock_.pid()) {
         clockLogged_ = true;
         coreLog()->debug("Stream clock follows PCR on PID {:#06x}", *pcrClock_.pid());
+        // Packets before the first PCR have no time (all at 0): leave them out of the
+        // first bitrate window, which they would inflate.
+        windowPackets_ = 0;
+        for (auto& [pid, st] : pidState_) st.windowPackets = 0;
+        windowStart_ = now_;
     }
     if (!started_) {
         started_ = true;

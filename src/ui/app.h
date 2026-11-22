@@ -97,7 +97,8 @@ private:
         bool operator==(const VideoChoice&) const = default;
     };
     std::optional<core::Pid> videoPid_;       // user's choice; nullopt = first video stream
-    std::atomic<bool> videoAuto_{true};       // !videoPid_, readable by the packet tap
+    // videoPid_ for the packet tap (analysis thread): -1 = Auto (first video stream).
+    std::atomic<int> videoWanted_{-1};
     std::optional<VideoChoice> videoActive_;  // what the decoder was started on
     video::Picture picture_;
     bool havePicture_ = false;

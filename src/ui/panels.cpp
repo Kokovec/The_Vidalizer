@@ -945,6 +945,9 @@ void App::drawBitratePanel()
     ImGui::SameLine();
     ImGui::TextDisabled("Click a legend entry to hide it.");
 
+    // Pad the fit vertically: a constant bitrate would otherwise lie on the frame.
+    ImPlot::PushStyleVar(ImPlotStyleVar_FitPadding, ImVec2(0.0f, 0.1f));
+    // (applied when the plot fits, at EndPlot: popped after it)
     if (ImPlot::BeginPlot("##bitrate", ImVec2(-1, -1))) {
         ImPlot::SetupAxes("Stream time (s)", "Mbit/s", ImPlotAxisFlags_AutoFit, ImPlotAxisFlags_AutoFit);
         const int n = static_cast<int>(sampleTimes_.size());
@@ -958,6 +961,7 @@ void App::drawBitratePanel()
         }
         ImPlot::EndPlot();
     }
+    ImPlot::PopStyleVar();
     ImGui::End();
 }
 
