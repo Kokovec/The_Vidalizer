@@ -5,6 +5,7 @@
 #include <doctest/doctest.h>
 
 #include <memory>
+#include <set>
 
 using namespace vid::core;
 using namespace vid::test;
@@ -130,6 +131,54 @@ TEST_CASE("2.1 Transport_error: each packet with the TEI bit set")
     CHECK(e[0].pid == kAudio);
     CHECK(r->analyzer.pids().at(kAudio).transportErrors == 3);
     CHECK(countPriority(r->analyzer, 2) == 3);
+    CHECK(r->analyzer.transportErrorPackets() == 3);
+}
+
+static std::size_t packetsPidCount(const std::vector<Packet>& packets)
+{
+    std::set<Pid> pids;
+    for (const auto& p : packets) pids.insert(pidOf(p));
+    return pids.size();
+}
+
+TEST_CASE("2.1: a packet with TEI set doesn't count towards its (untrusted) PID")
+{
+    // As in a damaged satellite capture: the corrupted headers name PIDs that don't
+    // exist, some with an "adaptation field" that parses as a PCR.
+    auto packets = spts();
+    const std::size_t goodAudio = [&] {
+        std::size_t n = 0;
+        for (const auto& p : packets) n += pidOf(p) == kAudio;
+        return n;
+    }();
+    std::vector<Packet> out;
+    for (std::size_t i = 0; i < packets.size(); ++i) {
+        if (i % 50 == 3) {
+            Packet bad = makePacket(static_cast<Pid>(0x0400 + i % 1000), 5, Bytes(100, 0xAB),
+                                    {.pcr = 123'456'789ull * (i + 1), .scrambling = 2});
+            bad[1] |= 0x80; // transport_error_indicator
+            out.push_back(bad);
+        }
+        if (i % 97 == 5 && pidOf(packets[i]) == kAudio) { // TEI on a real PID too
+            Packet bad = packets[i];
+            bad[1] |= 0x80;
+            out.push_back(bad);
+        }
+        out.push_back(packets[i]);
+    }
+    const auto r = run(out);
+    const Analyzer& a = r->analyzer;
+    CHECK(a.clockPid() == Pid{kVideo});      // no fake PCR took the clock
+    CHECK(a.now() > 2900ms);                 // and stream time runs
+    CHECK(a.pids().size() == packetsPidCount(packets));
+    CHECK(a.pids().at(kAudio).packets == goodAudio);
+    CHECK(a.transportErrorPackets() == out.size() - packets.size());
+    CHECK(count(a, Indicator::TransportError) == out.size() - packets.size());
+    CHECK(count(a, Indicator::ContinuityCountError) == 0);
+    CHECK(count(a, Indicator::CatError) == 0);    // the "scrambled" bits are garbage too
+    CHECK(count(a, Indicator::UnreferencedPid) == 0);
+    for (const auto& e : r->errors)
+        if (e.indicator == Indicator::TransportError) CHECK((!e.pid || *e.pid == kAudio));
 }
 
 TEST_CASE("2.2 CRC_error: SDT, PMT and PAT sections with a bad CRC")
@@ -158,6 +207,19 @@ TEST_CASE("2.2 CRC_error: SDT, PMT and PAT sections with a bad CRC")
     CHECK(e[2].pid == kPatPid);
     CHECK(r->analyzer.pids().at(0x0011).crcErrors == 1);
     CHECK(count(r->analyzer, Indicator::PatError) == 0); // one PAT missing still leaves 200 ms gaps
+}
+
+TEST_CASE("2.2: a stuffing section (table_id 0x72) has no CRC to check")
+{
+    // Long-form stuffing with arbitrary bytes, as some multiplexers send on the EIT PID.
+    auto packets = spts();
+    Bytes payload{0x00, 0x72, 0xB0, 20};
+    payload.insert(payload.end(), 20, 0xA5);
+    packets[findNullRun(packets, 1, at(400))] = makePacket(0x0012, 0, payload, {.pusi = true});
+    packets[findNullRun(packets, 1, at(900))] = makePacket(0x0011, 0, payload, {.pusi = true});
+    const auto r = run(packets);
+    CHECK(count(r->analyzer, Indicator::CrcError) == 0);
+    CHECK(r->analyzer.pids().at(0x0012).crcErrors == 0);
 }
 
 TEST_CASE("2.3a PCR_repetition_error: PCRs more than 40 ms apart")

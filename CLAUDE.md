@@ -107,8 +107,8 @@ Streaming video analyzer with a GUI:
   - 1.3 and 1.5 use the PAT_error_2 and PMT_error_2 rules: a 0.5 s limit, wrong table_id on PID 0, and scrambling.
   - 1.6 watches the elementary-stream and PCR PIDs listed in the PMTs, with a 5 s timeout by default.
   - A timeout error repeats once per interval while the condition lasts. Sections with a bad CRC don't count as received.
-  - 2.1: every packet with transport_error_indicator set.
-  - 2.2: sections are reassembled on PAT, CAT, PMT PIDs, NIT (0x0010 or the PAT's network PID), SDT/BAT (0x0011), EIT (0x0012) and TOT (0x0014); long-form sections and the TOT (0x73) carry a CRC.
+  - 2.1: every packet with transport_error_indicator set. Its header is untrusted: it counts for 2.1, the TS bitrate and the capture tap only, never towards a PID (no PCR for the clock, CC, PID stats, scrambling, 3.4a). The alarm names the PID only if good packets were seen on it, else the stream. (A damaged DVB-S capture had 2,814 such packets on ~2,300 junk PIDs; one fake PCR took the stream clock.)
+  - 2.2: sections are reassembled on PAT, CAT, PMT PIDs, NIT (0x0010 or the PAT's network PID), SDT/BAT (0x0011), EIT (0x0012) and TOT (0x0014); long-form sections and the TOT (0x73) carry a CRC; the stuffing table (0x72) never does, even long-form.
   - 2.3a/2.3b and 2.4 are measured on the PCR PIDs named in the PMTs, by PCR value (not arrival time). 2.3a: > 40 ms between PCRs. 2.3b: > 100 ms forward or any backwards step without the discontinuity_indicator (the flag allows any jump; both restart the accuracy fit).
   - 2.4: least-squares fit of PCR against packet position over the last 1 s (>= 10 PCRs); the newest PCR's distance from the line is its error (limit 500 ns). Only judged when every interval's rate is within 2% of the fit (constant bitrate); VBR streams are "not measured", shown grey "n/a (VBR)" in the GUI.
   - 2.5: video/audio PIDs from the PMTs (`isVideoStreamType`, `isAudioStreamType`; not 0x06 private data). Timed from the PID's first PES start; raised only while the PID is flowing (seen in the last 350 ms), so a stopped PID is left to 1.6. Scrambled PES starts reset the timer (the PTS can't be read).

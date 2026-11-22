@@ -110,9 +110,16 @@ void Analyzer::onPacket(std::span<const std::uint8_t> raw)
     const TsPacket p = parsePacket(raw);
     ++totalPackets_;
 
+    // A packet with transport_error_indicator set has an untrustworthy header: its
+    // PID, CC and adaptation field may be garbage (in a damaged satellite capture
+    // they scatter over thousands of PIDs that don't exist, and a fake PCR among
+    // them would capture the stream clock). It counts for 2.1 and the TS rate only.
+    const bool trusted = !p.transportError;
+
     switch (options_.clock) {
     case ClockSource::Pcr:
-        now_ = pcrClock_.onPacket(p.pid, p.malformed ? std::nullopt : p.af.pcr, p.af.discontinuity);
+        now_ = pcrClock_.onPacket(p.pid, p.malformed || !trusted ? std::nullopt : p.af.pcr,
+                                  trusted && p.af.discontinuity);
         break;
     case ClockSource::Arrival: now_ = arrival_; break;
     case ClockSource::PacketRate:
@@ -136,11 +143,27 @@ void Analyzer::onPacket(std::span<const std::uint8_t> raw)
         tdtDeadline_ = now_ + options_.tdtInterval;
         rebuildReferenced();
     }
+
+    if (onPacket_) onPacket_(raw.first(kTsPacketSize), p.pid, now_);
+
+    if (!trusted) { // 2.1
+        ++transportErrorPackets_;
+        ++windowPackets_;
+        // Name the PID only if good packets have been seen on it; otherwise the
+        // error belongs to the stream.
+        std::optional<Pid> pid;
+        if (auto s = pidStats_.find(p.pid); s != pidStats_.end()) {
+            ++s->second.transportErrors;
+            pid = p.pid;
+        }
+        raise(Indicator::TransportError, pid, "transport_error_indicator set");
+        tick();
+        return;
+    }
+
     // 3.4a: a PID the PAT/PMTs/CAT don't refer to (0x0000-0x001F are reserved for PSI/SI).
     if (options_.priority3 && p.pid >= 0x0020 && p.pid != kNullPid && p.pid != 0x1FFB && !referenced_[p.pid])
         unreferenced_.try_emplace(p.pid, now_ + options_.unreferencedTimeout);
-
-    if (onPacket_) onPacket_(raw.first(kTsPacketSize), p.pid, now_);
 
     auto [statsIt, inserted] = pidStats_.try_emplace(p.pid);
     PidStats& stats = statsIt->second;
@@ -157,10 +180,6 @@ void Analyzer::onPacket(std::span<const std::uint8_t> raw)
     if (p.scrambling) ++stats.scrambledPackets;
     if (p.af.pcr) ++stats.pcrCount;
     if (p.malformed) ++stats.malformed;
-    if (p.transportError) { // 2.1
-        ++stats.transportErrors;
-        raise(Indicator::TransportError, p.pid, "transport_error_indicator set");
-    }
 
     const CcResult cc = checkContinuity(p, st, stats);
 
@@ -191,11 +210,16 @@ void Analyzer::onPacket(std::span<const std::uint8_t> raw)
         if (!alarms_.empty()) clearCondition(Indicator::PidError, p.pid);
     }
 
-    if (isSectionPid(p.pid) && cc != CcResult::Duplicate && !p.malformed && p.scrambling == 0 && !p.transportError) {
+    if (isSectionPid(p.pid) && cc != CcResult::Duplicate && !p.malformed && p.scrambling == 0) {
         const Pid pid = p.pid;
         st.sections.push(p, [this, pid](std::span<const std::uint8_t> s) { onSection(pid, s); });
     }
 
+    tick();
+}
+
+void Analyzer::tick()
+{
     if (now_ - windowStart_ >= options_.bitrateWindow) updateBitrates();
     if (now_ >= nextTimerCheck_) {
         checkTimers();
@@ -254,8 +278,9 @@ void Analyzer::onSection(Pid pid, std::span<const std::uint8_t> section)
     const auto h = parseSectionHeader(section);
     if (!h) return;
     // Long-form sections carry a CRC_32; so does the TOT (table_id 0x73), though it's
-    // short-form. The TDT (0x70) has none.
-    const bool hasCrc = h->syntaxIndicator || h->tableId == 0x73;
+    // short-form. The TDT (0x70) has none, nor does the stuffing table (0x72), whose
+    // bytes are arbitrary even when section_syntax_indicator is set.
+    const bool hasCrc = h->tableId != 0x72 && (h->syntaxIndicator || h->tableId == 0x73);
     if (hasCrc && !sectionCrcValid(section)) { // the section is not used
         ++pidStats_[pid].crcErrors;
         if (!intPids_.contains(pid)) // 2.2 covers PSI/SI tables, not the INT
@@ -579,8 +604,8 @@ void Analyzer::checkSi(Pid pid, const SectionHeader& h)
             const bool absenceReported = presence && alarms_.contains(alarmKey(*presence, pid));
             if (!absenceReported)
                 raise(Indicator::SiRepetitionError, pid,
-                      std::format("table_id 0x{:02X} section {} after {:.1f} s (max {} s)", tid, key.section,
-                                  toSec(gap), toMs(*max) / 1000));
+                      std::format("table_id 0x{:02X} section {} after {:.0f} ms (max {} ms)", tid, key.section,
+                                  toNs(gap) / 1e6, toMs(*max)));
         }
     }
 

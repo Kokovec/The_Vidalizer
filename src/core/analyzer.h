@@ -112,6 +112,9 @@ public:
     bool inSync() const { return framer_.locked(); }
     std::size_t packetSize() const { return framer_.packetSize(); }
     std::uint64_t totalPackets() const { return totalPackets_; }
+    // Packets with transport_error_indicator set. Their header can't be trusted,
+    // so they count here and for 2.1 but not towards any PID.
+    std::uint64_t transportErrorPackets() const { return transportErrorPackets_; }
     std::uint64_t bytesSkipped() const { return framer_.bytesSkipped(); }
     double bitrate() const { return totalBitrate_; }
     std::optional<Pid> clockPid() const { return pcrClock_.pid(); }
@@ -180,6 +183,7 @@ private:
     void rebuildPidDeadlines();
     void checkTimers();
     void updateBitrates();
+    void tick(); // per-packet tail: bitrate window and timers
     // Event errors are one-off; condition errors stay active until clearCondition().
     enum class ErrorKind { Event, Condition };
     void raise(Indicator i, std::optional<Pid> pid, std::string detail, ErrorKind kind = ErrorKind::Event);
@@ -208,6 +212,7 @@ private:
     bool everSynced_ = false;
     bool clockLogged_ = false;
     std::uint64_t totalPackets_ = 0;
+    std::uint64_t transportErrorPackets_ = 0;
 
     std::array<IndicatorStats, kIndicatorCount> indicators_{};
     std::deque<ErrorEvent> events_;

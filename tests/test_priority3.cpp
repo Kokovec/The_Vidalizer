@@ -174,7 +174,7 @@ TEST_CASE("3.2 SI_repetition_error: a table repeated less often than its maximum
         REQUIRE(e.size() == 1);
         CHECK(e[0].pid == Pid{0x0011});
         CHECK(e[0].detail.find("table_id 0x4A") != std::string::npos);
-        CHECK(e[0].detail.find("(max 10 s)") != std::string::npos);
+        CHECK_MESSAGE(e[0].detail.find("(max 10000 ms)") != std::string::npos, e[0].detail);
     }
     SUBCASE("an SDT gap already reported as 3.5a isn't reported again as 3.2")
     {

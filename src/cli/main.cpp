@@ -127,6 +127,9 @@ void printReport(const Analyzer& a, std::size_t maxEvents, const std::string& ti
     std::printf("Packet size   : %zu\n", a.packetSize());
     std::printf("Time base     : %s\n", timeBase.c_str());
     std::printf("Packets       : %llu\n", static_cast<unsigned long long>(a.totalPackets()));
+    if (a.transportErrorPackets())
+        std::printf("  with TEI    : %llu (header untrusted: not counted towards any PID)\n",
+                    static_cast<unsigned long long>(a.transportErrorPackets()));
     std::printf("Duration      : %.3f s (stream time)\n", seconds(a.now()));
     if (a.now() > Time{0})
         std::printf("Avg bitrate   : %.3f Mbit/s\n",
