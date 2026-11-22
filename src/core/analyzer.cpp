@@ -122,6 +122,7 @@ void Analyzer::onPacket(std::span<const std::uint8_t> raw)
 
     switch (options_.clock) {
     case ClockSource::Pcr:
+        clockNsPerPacket_ = pcrClock_.nsPerPacket();
         now_ = pcrClock_.onPacket(p.pid, p.malformed || !trusted ? std::nullopt : p.af.pcr,
                                   trusted && p.af.discontinuity);
         break;
@@ -870,6 +871,7 @@ void Analyzer::checkPcr(const TsPacket& p, PidStats& stats)
     auto restart = [&] {
         st.last = pcr;
         st.lastPacket = packet;
+        st.lastTime = now_;
         st.unwrapped = pcr;
         st.originPacket = packet;
         st.originTicks = pcr;
@@ -887,7 +889,26 @@ void Analyzer::checkPcr(const TsPacket& p, PidStats& stats)
     const double deltaNs = backwards ? -static_cast<double>(kWrap - forward) * 1000.0 / 27.0
                                      : static_cast<double>(forward) * 1000.0 / 27.0;
 
-    if (backwards || deltaNs > toNs(options_.pcrDiscontinuity)) { // 2.3b
+    // 2.3b is a PCR value that steps away from the time that passed. A forward step
+    // over the limit that matches the time since the last PCR is just a late PCR
+    // (2.3a): ISDB-T 1-seg services send one every ~200 ms. The time that passed: on
+    // the clock's own PID, the packets since the last PCR at the rate before this one;
+    // otherwise the stream clock.
+    bool late = false;
+    if (!backwards && deltaNs > toNs(options_.pcrDiscontinuity)) {
+        std::optional<double> elapsedNs;
+        if (options_.clock == ClockSource::Pcr && pcrClock_.pid() == p.pid) {
+            if (clockNsPerPacket_ > 0.0)
+                elapsedNs = static_cast<double>(packet - st.lastPacket) * clockNsPerPacket_;
+        } else if (now_ > st.lastTime) {
+            elapsedNs = static_cast<double>(toNs(now_ - st.lastTime));
+        }
+        if (elapsedNs) {
+            const double tolerance = std::max(static_cast<double>(toNs(options_.pcrDiscontinuity)), *elapsedNs * 0.1);
+            late = std::abs(deltaNs - *elapsedNs) <= tolerance;
+        }
+    }
+    if (backwards || (deltaNs > toNs(options_.pcrDiscontinuity) && !late)) { // 2.3b
         raise(Indicator::PcrDiscontinuityError, p.pid,
               std::format("PCR {} {:.1f} ms without discontinuity_indicator", backwards ? "went back" : "jumped",
                           std::abs(deltaNs) / 1e6));
@@ -902,6 +923,7 @@ void Analyzer::checkPcr(const TsPacket& p, PidStats& stats)
 
     st.last = pcr;
     st.lastPacket = packet;
+    st.lastTime = now_;
     st.unwrapped += forward;
     st.window.push_back(
         {static_cast<double>(packet - st.originPacket), static_cast<double>(st.unwrapped - st.originTicks)});

@@ -25,6 +25,7 @@ public:
 
     std::optional<Pid> pid() const { return pid_; }
     bool rateKnown() const { return nsPerPacket_ > 0.0; }
+    double nsPerPacket() const { return nsPerPacket_; } // between the last two PCRs; 0 = unknown
 
 private:
     Time extrapolate() const;

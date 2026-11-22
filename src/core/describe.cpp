@@ -129,6 +129,15 @@ std::string describePid(Pid pid, const std::map<std::uint16_t, ProgramInfo>& pro
     case 0x001D: return "Measurement (DVB)";
     case 0x001E: return "DIT (DVB)";
     case 0x001F: return "SIT (DVB)";
+    // ISDB (ARIB STD-B10, ABNT NBR 15603): only named when nothing references them
+    case 0x0023: return "SDTT (ISDB)";
+    case 0x0024: return "BIT (ISDB)";
+    case 0x0025: return "NBIT/LDT (ISDB)";
+    case 0x0026: return "M-EIT (ISDB)";
+    case 0x0027: return "L-EIT (ISDB, 1-seg)";
+    case 0x0028: return "SDTT (ISDB)";
+    case 0x0029: return "CDT (ISDB)";
+    case 0x1FF0: return "IIP (ISDB-T)";
     case 0x1FFB: return "ATSC PSIP";
     default: return "";
     }

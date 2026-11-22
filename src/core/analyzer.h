@@ -163,6 +163,7 @@ private:
     struct PcrState {
         std::optional<std::uint64_t> last; // 27 MHz
         std::uint64_t lastPacket = 0;      // totalPackets_ at that PCR
+        Time lastTime{0};                  // now_ at that PCR
         std::uint64_t unwrapped = 0;       // last PCR, unwrapped (continues past 2^33 wrap)
         // Least-squares fit of PCR against packet position over the last ~1 s, for 2.4.
         struct Point {
@@ -222,6 +223,7 @@ private:
     AnalyzerOptions options_;
     TsFramer framer_;
     PcrClock pcrClock_;
+    double clockNsPerPacket_ = 0.0; // the clock's packet rate before the current packet (2.3b)
     Time arrival_{0};
     Time now_{0};
     bool started_ = false;

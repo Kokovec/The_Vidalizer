@@ -268,6 +268,29 @@ TEST_CASE("2.3b PCR_discontinuity_indicator_error: jumps without the flag")
         REQUIRE(e.size() == 1);
         CHECK_MESSAGE(e[0].detail.find("PCR went back 89.5 ms") != std::string::npos, e[0].detail); // 100 ms less one interval
     }
+    SUBCASE("a late PCR whose value matches the time that passed is 2.3a, not 2.3b")
+    {
+        // The clock's own PID: 19 PCRs missing, a 200 ms gap.
+        for (int ms = 1510; ms < 1700; ms += 10) removePcr(packets[pcrPacketAt(packets, ms)]);
+        const auto r = run(packets);
+        CHECK(count(r->analyzer, Indicator::PcrDiscontinuityError) == 0);
+        const auto e = only(r, Indicator::PcrRepetitionError);
+        REQUIRE(e.size() == 1);
+        CHECK_MESSAGE(e[0].detail.find("PCR interval 20") != std::string::npos, e[0].detail);
+    }
+    SUBCASE("a second program's PCR every 200 ms (ISDB-T 1-seg) is 2.3a, not 2.3b")
+    {
+        StreamSpec s;
+        s.programs = {defaultProgram(1, 0x100), defaultProgram(2, 0x200)};
+        auto mpts = makeStream(s);
+        int n = 0;
+        for (auto& pk : mpts)
+            if (pidOf(pk) == 0x201 && hasPcr(pk) && n++ % 20 != 0) removePcr(pk);
+        const auto r = run(mpts);
+        CHECK(count(r->analyzer, Indicator::PcrDiscontinuityError) == 0);
+        CHECK(count(r->analyzer, Indicator::PcrRepetitionError) > 5);
+        for (const auto& e : only(r, Indicator::PcrRepetitionError)) CHECK(e.pid == Pid{0x201});
+    }
     SUBCASE("with discontinuity_indicator set: allowed")
     {
         for (std::size_t k = i; k < packets.size(); ++k)

@@ -208,6 +208,8 @@ void printReport(const Analyzer& a, std::size_t maxEvents, const std::string& ti
         std::printf("  0x%04X  max interval %.1f ms", pid, seconds(s.pcrIntervalMax) * 1000);
         if (s.pcrAccuracyNs)
             std::printf(", accuracy within %.0f ns%s\n", *s.pcrAccuracyNs, s.pcrConstantRate ? "" : " (now variable-bitrate)");
+        else if (s.pcrIntervalMax > std::chrono::milliseconds(100)) // the 1 s fit needs 10 PCRs
+            std::puts(", accuracy not measured (too few PCRs a second)");
         else
             std::puts(", accuracy not measured (variable bitrate)");
     }
