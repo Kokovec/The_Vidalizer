@@ -264,12 +264,7 @@ void App::runAgain()
     case SourceType::Srt: setSrtFields(run.srt); break;
     }
     suppressCaptureOnce_ = !run.capture; // a clip being played stays uncaptured
-    // A file's clips are the same every time: don't capture them again into the same
-    // folder. (A live input is different each time, so it's captured again.)
-    rerunNoCapture_ = run.type == SourceType::File && run.capture && captureEnabled_ && !run.capturedInto.empty() &&
-                      run.capturedInto == captureDir_;
-    uiLog()->info("Running the last analysis again{}",
-                  rerunNoCapture_ ? " (not capturing: its clips are already in the captures folder)" : "");
+    uiLog()->info("Running the last analysis again");
     startAnalysis();
 }
 
@@ -383,20 +378,36 @@ void App::playClip(const std::filesystem::path& path)
 void App::startAnalysis()
 {
     std::string error;
+    // A file path as typed, without surrounding quotes and whitespace.
+    std::string filePath = pathBuf_;
+    auto isJunk = [](char c) { return c == '"' || c == ' ' || c == '\t'; };
+    while (!filePath.empty() && isJunk(filePath.front())) filePath.erase(filePath.begin());
+    while (!filePath.empty() && isJunk(filePath.back())) filePath.pop_back();
+    // The same source as the last run? For a file, the same path whatever the pacing.
+    const bool sameSource = sourceType_ == SourceType::File
+                                ? lastRun_ && lastRun_->type == SourceType::File && lastRun_->path == filePath
+                                : fieldsMatchLastRun();
+
     // Error capture applies to the analysis about to start.
     // `allowed`: false for a clip (played, or anything in the captures folder: its
     // alarms are why it exists). `capturing`: what this run actually does.
     bool allowed = !suppressCaptureOnce_;
-    if (allowed && sourceType_ == SourceType::File && isInCaptureDir(pathBuf_)) {
+    if (allowed && sourceType_ == SourceType::File && isInCaptureDir(filePath)) {
         allowed = false;
         uiLog()->info("Not capturing: the file is in the captures folder");
     }
-    const bool capturing = captureEnabled_ && allowed && !rerunNoCapture_;
+    // A file's clips are the same every time: don't capture them again into the same
+    // folder. (A live input is different each time, so it's captured again.)
+    const bool alreadyCaptured = sourceType_ == SourceType::File && sameSource && !lastRun_->capturedInto.empty() &&
+                                 lastRun_->capturedInto == captureDir_;
+    if (captureEnabled_ && allowed && alreadyCaptured)
+        uiLog()->info("Not capturing: this file's clips are already in the captures folder");
+    const bool capturing = captureEnabled_ && allowed && !alreadyCaptured;
     // Where this source's clips are: kept through re-runs that skip capturing.
     std::string capturedInto;
     if (capturing)
         capturedInto = captureDir_;
-    else if (rerunNoCapture_ && lastRun_)
+    else if (alreadyCaptured)
         capturedInto = lastRun_->capturedInto;
     captureOffReason_ = capturing          ? ""
                         : !captureEnabled_ ? "capture is off"
@@ -410,12 +421,10 @@ void App::startAnalysis()
         session_.setCapture(std::nullopt);
     }
     suppressCaptureOnce_ = false;
-    rerunNoCapture_ = false;
     const bool capture = allowed;
     // The video starts over with the new input (stop the old input first: its
     // thread could otherwise restart the decoder). A re-run of the same source keeps
     // the chosen video PID; a new source goes back to Auto.
-    const bool sameSource = fieldsMatchLastRun();
     session_.stop();
     video_.stop();
     videoActive_.reset();
@@ -424,11 +433,7 @@ void App::startAnalysis()
     havePicture_ = false;
     videoDrained_ = false;
     if (sourceType_ == SourceType::File) {
-        std::string path = pathBuf_;
-        // Tolerate a pasted path in quotes and surrounding whitespace.
-        auto isJunk = [](char c) { return c == '"' || c == ' ' || c == '\t'; };
-        while (!path.empty() && isJunk(path.front())) path.erase(path.begin());
-        while (!path.empty() && isJunk(path.back())) path.pop_back();
+        const std::string& path = filePath;
         if (path.empty()) {
             inputError_ = "Enter a file path, click Browse..., or drop a file on the window.";
             return;
@@ -547,18 +552,24 @@ void App::pollSession()
 // Picks the PID to decode from the PMTs and uploads new pictures to the texture.
 void App::updateVideo()
 {
-    std::optional<VideoChoice> choice;
+    // The chosen PID, or in Auto the first video stream of the PMTs. In Auto, a
+    // decoder the packet tap already started on a video stream (the first to appear in
+    // the stream, maybe not the first program's) is kept, rather than restarted.
+    std::optional<VideoChoice> choice, running;
+    bool allPmtsKnown = !snap_.programs.empty();
+    const auto runningPid = video_.pid();
     for (const auto& [num, prog] : snap_.programs) {
-        if (!prog.pmt) continue;
+        if (!prog.pmt) {
+            allPmtsKnown = false;
+            continue;
+        }
         for (const auto& es : prog.pmt->streams) {
             if (video::codecForStreamType(es.streamType) == video::Codec::None) continue;
-            if (!videoPid_ || *videoPid_ == es.pid) {
-                choice = VideoChoice{es.pid, es.streamType};
-                break;
-            }
+            if (!running && runningPid == es.pid) running = VideoChoice{es.pid, es.streamType};
+            if (!choice && (!videoPid_ || *videoPid_ == es.pid)) choice = VideoChoice{es.pid, es.streamType};
         }
-        if (choice) break;
     }
+    if (!videoPid_ && running) choice = running;
     videoWanted_ = videoPid_ ? static_cast<int>(*videoPid_) : -1;
     if (choice) {
         // In Auto the packet tap has usually started it already; (re)start only for
@@ -569,7 +580,9 @@ void App::updateVideo()
             video_.start(choice->pid, choice->streamType);
             havePicture_ = false;
         }
-    } else if (videoPid_ && video_.pid()) { // the chosen PID isn't in the PMTs
+    } else if (videoPid_ && runningPid && allPmtsKnown) {
+        // The chosen PID isn't in the PMTs. (Until they are all known — the snapshot
+        // lags the input — the packet tap may rightly have started it already.)
         video_.stop();
         havePicture_ = false;
     }
