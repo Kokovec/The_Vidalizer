@@ -86,6 +86,20 @@ TEST_CASE("a data stream is named from its data_broadcast_id_descriptor")
     CHECK(describeStream(plain) == "H.264/AVC");
 }
 
+TEST_CASE("private streams are named from their descriptors")
+{
+    // As in an Australian DVB-T multiplex: HbbTV AIT, teletext, AC-3 in PES private data.
+    CHECK(describeStream({0x05, 0x0306, {0x6F, 0x03, 0x00, 0x10, 0x01}}) == "AIT (HbbTV) (Private sections)");
+    CHECK(describeStream({0x06, 0x0304, {0x56, 0x05, 'e', 'n', 'g', 0x10, 0x88}}) == "Teletext (PES private data)");
+    CHECK(describeStream({0x06, 0x0343, {0x0A, 0x04, 'e', 'n', 'g', 0x00, 0x6A, 0x01, 0x00}}) ==
+          "AC-3 audio (PES private data)");
+    CHECK(describeStream({0x06, 0x0400, {0x59, 0x08, 'e', 'n', 'g', 0x10, 0, 1, 0, 1}}) == "DVB subtitles (PES private data)");
+    CHECK(describeStream({0x15, 0x0500, {0x05, 0x04, 'K', 'L', 'V', 'A'}}).starts_with("KLV metadata"));
+    // A DVB descriptor wins over a registration seen first.
+    CHECK(describeStream({0x06, 0x0600, {0x05, 0x04, 'C', 'U', 'E', 'I', 0x7A, 0x01, 0x00}}).starts_with("E-AC-3"));
+    CHECK(describeStream({0x06, 0x0700, {}}) == "PES private data");
+}
+
 TEST_CASE("NIT: network name and a terrestrial delivery system")
 {
     // As in a DVB-H capture: "Thomson", DVB-T 586 MHz, 8 MHz, QPSK, 2/3, guard 1/4, 8k,

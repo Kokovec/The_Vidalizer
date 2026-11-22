@@ -1,6 +1,7 @@
 #include "core/describe.h"
 
 #include <format>
+#include <span>
 
 namespace vid::core {
 
@@ -27,6 +28,50 @@ const char* dataBroadcastName(std::uint16_t id)
     }
 }
 
+// What a stream's descriptors say it carries, for stream types that don't
+// (PES private data, private sections): EN 300 468 and registration descriptors.
+std::optional<std::string> contentFromDescriptors(std::span<const std::uint8_t> d)
+{
+    std::optional<std::string> found;
+    for (std::size_t i = 0; i + 2 <= d.size();) {
+        const std::uint8_t tag = d[i];
+        const std::size_t len = d[i + 1];
+        if (i + 2 + len > d.size()) break;
+        const auto body = d.subspan(i + 2, len);
+        i += 2 + len;
+        switch (tag) {
+        case 0x6F: { // application_signalling_descriptor: AIT
+            if (body.size() >= 2 && (((body[0] << 8) | body[1]) & 0x7FFF) == 0x0010) return "AIT (HbbTV)";
+            return "AIT";
+        }
+        case 0x56: return "Teletext";
+        case 0x59: return "DVB subtitles";
+        case 0x6A: return "AC-3 audio";
+        case 0x7A: return "E-AC-3 audio";
+        case 0x7B: return "DTS audio";
+        case 0x7C: return "AAC audio";
+        case 0x7F: // extension descriptor
+            if (!body.empty() && body[0] == 0x15) return "AC-4 audio";
+            break;
+        case 0x8A: return "SCTE-35 cue"; // cue_identifier_descriptor (SCTE 35)
+        case 0x05: // registration_descriptor: keep looking, a DVB descriptor is more specific
+            if (body.size() >= 4 && !found) {
+                const std::string id(reinterpret_cast<const char*>(body.data()), 4);
+                if (id == "AC-3") found = "AC-3 audio";
+                else if (id == "EAC3") found = "E-AC-3 audio";
+                else if (id == "Opus") found = "Opus audio";
+                else if (id == "BSSD") found = "SMPTE 302M audio";
+                else if (id == "KLVA") found = "KLV metadata";
+                else if (id == "ID3 ") found = "ID3 metadata";
+                else if (id == "CUEI") found = "SCTE-35 cue";
+            }
+            break;
+        default: break;
+        }
+    }
+    return found;
+}
+
 } // namespace
 
 std::string describeStream(const ElementaryStream& es)
@@ -37,6 +82,8 @@ std::string describeStream(const ElementaryStream& es)
         const char* what = dataBroadcastName(*id);
         return what ? std::format("{} ({})", what, name) : std::format("data broadcast 0x{:04X} ({})", *id, name);
     }
+    if (es.streamType == 0x05 || es.streamType == 0x06 || es.streamType == 0x15 || es.streamType >= 0x80)
+        if (const auto what = contentFromDescriptors(es.descriptors)) return std::format("{} ({})", *what, name);
     return name;
 }
 
