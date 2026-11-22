@@ -133,7 +133,7 @@ ImVec4 levelColor(spdlog::level::level_enum level)
 // Bits per second over the whole analysis so far (188-byte packets).
 double App::averageBitrate(std::uint64_t packets) const
 {
-    const double s = seconds(snap_.now);
+    const double s = seconds(snap_.elapsed);
     return s > 0 ? static_cast<double>(packets) * 188 * 8 / s : 0.0;
 }
 
@@ -204,7 +204,7 @@ void App::drawInputPanel()
             ImGui::TextColored(kGreen, "In sync, %zu-byte packets", snap_.packetSize);
         else
             ImGui::TextColored(kRed, "No sync");
-        ImGui::Text("%s  %s", snap_.network || snap_.srt ? "Elapsed    " : "Stream time", formatTime(snap_.now).c_str());
+        ImGui::Text("%s  %s", snap_.network || snap_.srt ? "Elapsed    " : "Stream time", formatTime(snap_.elapsed).c_str());
     }
     if (snap_.network) drawNetworkStats();
     if (snap_.srt) drawSrtStats();
@@ -471,9 +471,9 @@ void App::drawOverviewPanel()
         row("Source", snap_.source);
         row("TS id", snap_.tsid ? std::to_string(*snap_.tsid) : "-");
         row("Bitrate", formatBitrate(snap_.bitrate));
-        if (snap_.now > core::Time{0})
-            row("Average", formatBitrate(static_cast<double>(snap_.totalPackets) * 188 * 8 / seconds(snap_.now)));
-        row("Duration", formatTime(snap_.now));
+        if (snap_.elapsed > core::Time{0})
+            row("Average", formatBitrate(static_cast<double>(snap_.totalPackets) * 188 * 8 / seconds(snap_.elapsed)));
+        row("Duration", formatTime(snap_.elapsed));
         row("Packets", std::to_string(snap_.totalPackets));
         ImGui::TableNextRow();
         ImGui::TableNextColumn();

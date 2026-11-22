@@ -2,6 +2,7 @@
 
 #include "core/types.h"
 
+#include <algorithm>
 #include <optional>
 
 namespace vid::core {
@@ -11,7 +12,10 @@ namespace vid::core {
 // last two PCRs, but not past where the next PCR is due (the last PCR interval
 // on), so variable-bitrate streams don't run the clock ahead. Handles 33-bit
 // wraparound; a discontinuity or an implausible jump rebases the clock without
-// moving time backwards.
+// moving time backwards. A flagged discontinuity that steps forward less than
+// kMaxPcrGap (lost or spliced data, as capture devices flag it) is time that
+// passed: elapsed() includes it, the clock itself doesn't (the packets before it
+// were already timed, and a jump would fake PAT/PMT gaps).
 class PcrClock {
 public:
     static constexpr std::uint64_t kPcrWrap = (std::uint64_t{1} << 33) * 300;
@@ -26,6 +30,8 @@ public:
     std::optional<Pid> pid() const { return pid_; }
     bool rateKnown() const { return nsPerPacket_ > 0.0; }
     double nsPerPacket() const { return nsPerPacket_; } // between the last two PCRs; 0 = unknown
+    // The time the stream spans by its PCR: the clock plus flagged forward steps it didn't take.
+    Time elapsed() const { return std::max(Time{0}, last_ + skipped_); }
 
 private:
     Time extrapolate() const;
@@ -35,6 +41,7 @@ private:
     std::uint64_t lastPcr_ = 0;
     Time refTime_{0};
     Time last_{0};
+    Time skipped_{0}; // at flagged forward steps: the PCR's step less what the clock took (signed)
     std::uint64_t packetsSince_ = 0;
     double nsPerPacket_ = 0.0;
 };

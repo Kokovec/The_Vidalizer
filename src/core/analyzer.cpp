@@ -1056,7 +1056,10 @@ void Analyzer::checkPesStructure(const TsPacket& p, PesState& st, bool ccBroken)
         st.lastDts.reset();
         return;
     }
-    if (p.af.discontinuity) st.lastDts.reset();
+    if (p.af.discontinuity) { // announced: data may be missing here (its CC jump is exempt too)
+        st.lastDts.reset();
+        st.active = false;
+    }
     if (!p.pusi) {
         if (ccBroken)
             st.active = false;

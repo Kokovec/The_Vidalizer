@@ -193,6 +193,58 @@ TEST_CASE("PCR clock: a variable-bitrate stream doesn't run the clock ahead")
     CHECK(end <= 5.0 + 1e-6);
 }
 
+TEST_CASE("PCR clock: a flagged discontinuity")
+{
+    // Constant 40 packets per 100 ms for 5 s; at 2 s, 300 ms of packets are lost and
+    // the next PCR carries the discontinuity_indicator (as capture devices do).
+    auto packets = vbrStream({40}, 50);
+    const auto pcrPacketAt = [&](std::uint64_t pcr) {
+        for (std::size_t i = 0; i < packets.size(); ++i)
+            if (pidOf(packets[i]) == 0x101 && (packets[i][3] & 0x20) && (packets[i][5] & 0x10)) {
+                const auto& p = packets[i];
+                const std::uint64_t base = (std::uint64_t{p[6]} << 25) | (std::uint64_t{p[7]} << 17) |
+                                           (std::uint64_t{p[8]} << 9) | (std::uint64_t{p[9]} << 1) | (p[10] >> 7);
+                if (base * 300 == pcr) return i;
+            }
+        FAIL("no such PCR");
+        return std::size_t{0};
+    };
+    SUBCASE("a forward step: the time passed")
+    {
+        const std::size_t from = pcrPacketAt(2'700'000ull * 20), to = pcrPacketAt(2'700'000ull * 23);
+        packets[to][5] |= 0x80; // discontinuity_indicator
+        packets.erase(packets.begin() + static_cast<std::ptrdiff_t>(from), packets.begin() + static_cast<std::ptrdiff_t>(to));
+        Analyzer a;
+        a.feed(flatten(packets));
+        // The clock doesn't jump (that would fake PAT/PMT gaps); elapsed() has the step.
+        const double end = std::chrono::duration<double>(a.elapsed()).count(); // last PCR 4.9 s, then held
+        CHECK(end >= 4.9);                                                      // (without the step: about 4.6)
+        CHECK(end <= 5.0 + 1e-6);
+        CHECK(std::chrono::duration<double>(a.now()).count() < 4.7);
+        CHECK(a.indicator(Indicator::PatError).count == 0);
+    }
+    SUBCASE("a new time base (backwards): rebased, no time lost or added")
+    {
+        for (std::size_t i = pcrPacketAt(2'700'000ull * 20); i < packets.size(); ++i)
+            if (pidOf(packets[i]) == 0x101 && (packets[i][3] & 0x20) && (packets[i][5] & 0x10)) {
+                auto& p = packets[i];
+                const std::uint64_t base = ((std::uint64_t{p[6]} << 25) | (std::uint64_t{p[7]} << 17) |
+                                            (std::uint64_t{p[8]} << 9) | (std::uint64_t{p[9]} << 1) | (p[10] >> 7)) -
+                                           900'000; // 10 s back
+                p[6] = static_cast<std::uint8_t>(base >> 25);
+                p[7] = static_cast<std::uint8_t>(base >> 17);
+                p[8] = static_cast<std::uint8_t>(base >> 9);
+                p[9] = static_cast<std::uint8_t>(base >> 1);
+                p[10] = static_cast<std::uint8_t>(((base & 1) << 7) | (p[10] & 0x7F));
+                if (base + 900'000 == 2'700'000ull * 20 / 300) p[5] |= 0x80;
+            }
+        Analyzer a;
+        a.feed(flatten(packets));
+        CHECK(std::chrono::duration<double>(a.now()).count() == doctest::Approx(4.9).epsilon(0.03));
+        CHECK(a.elapsed() == a.now()); // a step back isn't time that passed
+    }
+}
+
 TEST_CASE("PCR clock: time keeps running when the PCR stops")
 {
     // Constant 40 packets per 100 ms; PCRs stop after 1 s, PAT/PMT/video continue

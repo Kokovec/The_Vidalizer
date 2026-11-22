@@ -131,10 +131,10 @@ void printReport(const Analyzer& a, std::size_t maxEvents, const std::string& ti
     if (a.transportErrorPackets())
         std::printf("  with TEI    : %llu (header untrusted: not counted towards any PID)\n",
                     static_cast<unsigned long long>(a.transportErrorPackets()));
-    std::printf("Duration      : %.3f s (stream time)\n", seconds(a.now()));
-    if (a.now() > Time{0})
+    std::printf("Duration      : %.3f s (stream time)\n", seconds(a.elapsed()));
+    if (a.elapsed() > Time{0})
         std::printf("Avg bitrate   : %.3f Mbit/s\n",
-                    static_cast<double>(a.totalPackets()) * 188 * 8 / seconds(a.now()) / 1e6);
+                    static_cast<double>(a.totalPackets()) * 188 * 8 / seconds(a.elapsed()) / 1e6);
     if (a.bytesSkipped()) std::printf("Bytes skipped : %llu (while hunting for sync)\n",
                                       static_cast<unsigned long long>(a.bytesSkipped()));
     if (auto id = a.transportStreamId()) std::printf("TS id         : %u\n", *id);
@@ -193,7 +193,7 @@ void printReport(const Analyzer& a, std::size_t maxEvents, const std::string& ti
     for (const auto& [pid, s] : a.pids()) {
         std::printf("  0x%04X %10llu %8.1f %6llu %6llu %6llu %5llu  %s\n", pid,
                     static_cast<unsigned long long>(s.packets),
-                    a.now() > Time{0} ? static_cast<double>(s.packets) * 188 * 8 / seconds(a.now()) / 1000.0 : 0.0,
+                    a.elapsed() > Time{0} ? static_cast<double>(s.packets) * 188 * 8 / seconds(a.elapsed()) / 1000.0 : 0.0,
                     static_cast<unsigned long long>(s.ccErrors), static_cast<unsigned long long>(s.transportErrors),
                     static_cast<unsigned long long>(s.scrambledPackets), static_cast<unsigned long long>(s.crcErrors),
                     describePid(pid, a.programs(), a.networkPid(), &a.services()).c_str());

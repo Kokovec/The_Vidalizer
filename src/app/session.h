@@ -33,6 +33,7 @@ struct Snapshot {
     std::uint64_t sourceSize = 0;
 
     core::Time now{0};
+    core::Time elapsed{0}; // Analyzer::elapsed(): for the duration and average bitrates
     bool inSync = false;
     std::size_t packetSize = 0;
     std::uint64_t totalPackets = 0;

@@ -320,6 +320,7 @@ Snapshot Session::snapshot() const
 
     const core::Analyzer& a = *analyzer_;
     s.now = a.now();
+    s.elapsed = a.elapsed();
     s.inSync = a.inSync();
     s.packetSize = a.packetSize();
     s.totalPackets = a.totalPackets();

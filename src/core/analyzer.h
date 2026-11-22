@@ -121,6 +121,9 @@ public:
 
     const AnalyzerOptions& options() const { return options_; }
     Time now() const { return now_; }
+    // The time the input spans: now(), plus (PCR clock) flagged forward PCR steps the
+    // clock didn't take. For the duration and average bitrates.
+    Time elapsed() const { return options_.clock == ClockSource::Pcr ? pcrClock_.elapsed() : now_; }
     bool inSync() const { return framer_.locked(); }
     std::size_t packetSize() const { return framer_.packetSize(); }
     std::uint64_t totalPackets() const { return totalPackets_; }
