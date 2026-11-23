@@ -330,10 +330,55 @@ core::UdpEndpoint App::udpEndpointFromFields() const
     return ep;
 }
 
+namespace {
+std::pair<int, int> runKey(core::Indicator i, std::optional<core::Pid> pid)
+{
+    return {static_cast<int>(i), pid ? static_cast<int>(*pid) : -1};
+}
+} // namespace
+
+void App::addError(const core::ErrorEvent& e)
+{
+    ++errorTotal_;
+    const auto key = runKey(e.indicator, e.pid);
+    if (auto it = openRuns_.find(key); it != openRuns_.end() && it->second >= errorRowBase_) {
+        ErrorRow& row = errorRows_[static_cast<std::size_t>(it->second - errorRowBase_)];
+        if (!row.closedAt || e.time <= *row.closedAt) { // still the same alarm
+            row.last = std::max(row.last, e.time);
+            row.detail = e.detail;
+            ++row.count;
+            return;
+        }
+    }
+    errorRows_.push_back({e.time, e.time, e.indicator, e.pid, e.detail, 1, std::nullopt});
+    openRuns_[key] = errorRowBase_ + errorRows_.size() - 1;
+    while (errorRows_.size() > kMaxErrorRows) {
+        errorTotal_ -= errorRows_.front().count;
+        errorRows_.pop_front();
+        ++errorRowBase_;
+    }
+}
+
+void App::endErrorRun(const core::AlarmEvent& a)
+{
+    const auto it = openRuns_.find(runKey(a.indicator, a.pid));
+    if (it == openRuns_.end() || it->second < errorRowBase_) return;
+    ErrorRow& row = errorRows_[static_cast<std::size_t>(it->second - errorRowBase_)];
+    if (!row.closedAt) row.closedAt = a.time;
+}
+
+void App::clearErrorRows()
+{
+    errorRows_.clear();
+    errorRowBase_ = 0;
+    openRuns_.clear();
+    errorTotal_ = 0;
+}
+
 void App::resetHistories()
 {
     alarmHistory_.clear();
-    errorHistory_.clear();
+    clearErrorRows();
     errorFilter_ = -1;
     sampleTimes_.clear();
     sampleTotal_.clear();
@@ -529,11 +574,15 @@ void App::pollSession()
             uiLog()->debug("{} captured clip(s) no longer in the folder; removed from the list", before - clips_.size());
     }
 
+    // Errors before alarms: a run's clear is then always seen after the errors before
+    // it, and errors after a clear (time > closedAt) start a new row.
+    std::vector<core::ErrorEvent> errors;
+    session_.drainErrors(errors);
+    for (const auto& e : errors) addError(e);
+    const std::size_t alarmsBefore = alarmHistory_.size();
     session_.drainAlarms(alarmHistory_);
-    session_.drainErrors(errorHistory_);
-    if (errorHistory_.size() > kMaxErrorHistory)
-        errorHistory_.erase(errorHistory_.begin(),
-                            errorHistory_.begin() + static_cast<std::ptrdiff_t>(errorHistory_.size() - kMaxErrorHistory));
+    for (std::size_t i = alarmsBefore; i < alarmHistory_.size(); ++i)
+        if (alarmHistory_[i].transition == core::AlarmTransition::Cleared) endErrorRun(alarmHistory_[i]);
     if (alarmHistory_.size() > kMaxAlarmHistory)
         alarmHistory_.erase(alarmHistory_.begin(),
                             alarmHistory_.begin() + static_cast<std::ptrdiff_t>(alarmHistory_.size() - kMaxAlarmHistory));

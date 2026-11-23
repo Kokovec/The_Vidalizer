@@ -849,8 +849,9 @@ void App::drawAlarmsPanel()
                                   ImGuiTableFlags_Resizable | ImGuiTableFlags_SizingFixedFit;
     auto width = [](const char* sample) { return ImGui::CalcTextSize(sample).x; };
 
-    // Every error occurrence, not just alarm changes.
-    const std::string errorsTab = std::format("All errors ({})###errors", errorHistory_.size());
+    // Every error occurrence, not just alarm changes: one row per run of an indicator
+    // + PID (until its alarm clears), with how many errors and when.
+    const std::string errorsTab = std::format("All errors ({})###errors", errorTotal_);
     if (ImGui::BeginTabItem(errorsTab.c_str())) {
         // Filter by indicator (only those with errors are offered).
         const char* current = errorFilter_ < 0 ? "All indicators" : core::kIndicatorInfo[static_cast<std::size_t>(errorFilter_)].name;
@@ -868,38 +869,49 @@ void App::drawAlarmsPanel()
         ImGui::SameLine();
         ImGui::Checkbox("Auto-scroll##err", &errorsAutoScroll_);
         ImGui::SameLine();
-        if (ImGui::Button("Clear##err")) errorHistory_.clear();
-        if (errorHistory_.size() >= kMaxErrorHistory) {
-            ImGui::SameLine();
-            ImGui::TextDisabled("(the last %zu are kept; counts in TR 101 290 are complete)", kMaxErrorHistory);
-        }
+        if (ImGui::Button("Clear##err")) clearErrorRows();
+        ImGui::SameLine();
+        ImGui::TextDisabled("(?)");
+        ImGui::SetItemTooltip("One row per run of errors on an indicator and PID: it grows (red, Last and Count\n"
+                              "updating) until that alarm clears; the next error starts a new row.\n"
+                              "Detail is the latest error's.%s",
+                              errorRowBase_ > 0 ? "\nOlder rows were dropped; the counts in TR 101 290 are complete." : "");
 
         std::vector<std::size_t> rows;
-        rows.reserve(errorHistory_.size());
-        for (std::size_t i = 0; i < errorHistory_.size(); ++i)
-            if (errorFilter_ < 0 || static_cast<int>(errorHistory_[i].indicator) == errorFilter_) rows.push_back(i);
+        rows.reserve(errorRows_.size());
+        for (std::size_t i = 0; i < errorRows_.size(); ++i)
+            if (errorFilter_ < 0 || static_cast<int>(errorRows_[i].indicator) == errorFilter_) rows.push_back(i);
 
-        if (ImGui::BeginTable("errors", 4, flags)) {
+        if (ImGui::BeginTable("errors", 6, flags)) {
             ImGui::TableSetupScrollFreeze(0, 1);
-            ImGui::TableSetupColumn("Stream time", ImGuiTableColumnFlags_WidthFixed, width("00:00:00.000"));
+            ImGui::TableSetupColumn("First", ImGuiTableColumnFlags_WidthFixed, width("00:00:00.000"));
+            ImGui::TableSetupColumn("Last", ImGuiTableColumnFlags_WidthFixed, width("00:00:00.000"));
+            ImGui::TableSetupColumn("Count", ImGuiTableColumnFlags_WidthFixed, width("0000000"));
             ImGui::TableSetupColumn("Indicator", ImGuiTableColumnFlags_WidthFixed, width("2.3b PCR_discontinuity_indicator_error"));
             ImGui::TableSetupColumn("PID", ImGuiTableColumnFlags_WidthFixed, width("0x0000"));
-            ImGui::TableSetupColumn("Detail", ImGuiTableColumnFlags_WidthStretch);
+            ImGui::TableSetupColumn("Detail (latest)", ImGuiTableColumnFlags_WidthStretch);
             ImGui::TableHeadersRow();
             ImGuiListClipper clipper;
             clipper.Begin(static_cast<int>(rows.size()));
             while (clipper.Step()) {
                 for (int r = clipper.DisplayStart; r < clipper.DisplayEnd; ++r) {
-                    const auto& e = errorHistory_[rows[static_cast<std::size_t>(r)]];
+                    const auto& e = errorRows_[rows[static_cast<std::size_t>(r)]];
+                    const bool active = !e.closedAt;
+                    if (active) ImGui::PushStyleColor(ImGuiCol_Text, kRed);
                     ImGui::TableNextRow();
                     ImGui::TableNextColumn();
-                    ImGui::TextUnformatted(formatTime(e.time).c_str());
+                    ImGui::TextUnformatted(formatTime(e.first).c_str());
+                    ImGui::TableNextColumn();
+                    if (e.count > 1) ImGui::TextUnformatted(formatTime(e.last).c_str());
+                    ImGui::TableNextColumn();
+                    ImGui::Text("%llu", static_cast<unsigned long long>(e.count));
                     ImGui::TableNextColumn();
                     ImGui::Text("%s %s", core::info(e.indicator).id, core::info(e.indicator).name);
                     ImGui::TableNextColumn();
                     ImGui::TextUnformatted(pidText(e.pid).c_str());
                     ImGui::TableNextColumn();
                     ImGui::TextUnformatted(e.detail.c_str());
+                    if (active) ImGui::PopStyleColor();
                 }
             }
             if (errorsAutoScroll_ && ImGui::GetScrollY() >= ImGui::GetScrollMaxY()) ImGui::SetScrollHereY(1.0f);

@@ -6,7 +6,9 @@
 
 #include <chrono>
 #include <cstdint>
+#include <deque>
 #include <map>
+#include <utility>
 #include <mutex>
 #include <optional>
 #include <string>
@@ -200,9 +202,25 @@ private:
     // Alarm history (drained from the session)
     std::vector<core::AlarmEvent> alarmHistory_;
     bool alarmsAutoScroll_ = true;
-    // Every error occurrence (drained from the session), newest last
-    static constexpr std::size_t kMaxErrorHistory = 50000;
-    std::vector<core::ErrorEvent> errorHistory_;
+    // Every error occurrence (drained from the session), as runs: errors of one
+    // indicator + PID join one row until that alarm clears, so a steady fault (a
+    // PCR every 70 ms: 14 errors/s) is one row, not thousands that push the rest out.
+    struct ErrorRow {
+        core::Time first{0}, last{0};
+        core::Indicator indicator{};
+        std::optional<core::Pid> pid;
+        std::string detail; // the latest error's
+        std::uint64_t count = 0;
+        std::optional<core::Time> closedAt; // the alarm cleared: later errors start a new row
+    };
+    static constexpr std::size_t kMaxErrorRows = 50000; // oldest rows dropped
+    std::deque<ErrorRow> errorRows_;
+    std::uint64_t errorRowBase_ = 0;                          // serial number of errorRows_.front()
+    std::map<std::pair<int, int>, std::uint64_t> openRuns_;   // (indicator, PID or -1) -> row serial
+    std::uint64_t errorTotal_ = 0;                            // errors in errorRows_ (sum of counts)
+    void addError(const core::ErrorEvent& e);
+    void endErrorRun(const core::AlarmEvent& a); // a Cleared alarm closes its row
+    void clearErrorRows();
     bool errorsAutoScroll_ = true;
     int errorFilter_ = -1; // index of an Indicator, or -1 for all
 
