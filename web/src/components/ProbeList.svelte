@@ -10,8 +10,10 @@
   let error = $state('');
   let busy = $state(false);
 
-  // Real time for the next start of a file probe, by probe id (default: as configured).
+  // Settings for the next start, by probe id (default: as configured): real time
+  // (files only) and capture.
   let restartRealtime = $state<Record<string, boolean>>({});
+  let restartCapture = $state<Record<string, boolean>>({});
   const isFile = (p: ProbeSummary) => !/^(udp|rtp|srt):\/\//i.test(p.config.source);
 
   function startedText(p: ProbeSummary): string {
@@ -87,14 +89,30 @@
           <button
             onclick={(e) => {
               e.stopPropagation();
+              const capture = restartCapture[p.id] ?? p.config.capture;
               const realtime = restartRealtime[p.id] ?? p.config.realtime;
-              act(() => store.startProbe(p.id, isFile(p) ? { realtime } : undefined));
+              act(async () => {
+                await store.startProbe(p.id, isFile(p) ? { realtime, capture } : { capture });
+                delete restartCapture[p.id]; // now the probe's own settings
+                delete restartRealtime[p.id];
+              });
             }}
           >
             {p.state === 'Running' ? 'Restart' : 'Start'}
           </button>
+          <button
+            class="remove"
+            onclick={(e) => {
+              e.stopPropagation();
+              if (confirm(`Remove probe "${p.config.name}"?`)) act(() => store.removeProbe(p.id));
+            }}>Remove</button
+          >
+        </div>
+        <!-- Applied by Start/Restart; they stay with the probe for later runs. -->
+        <div class="options small" role="group" aria-label="Settings for the next start">
+          <span class="dim">Next start:</span>
           {#if isFile(p)}
-            <label class="small" title="Read the file at its own pace (to watch its video), or as fast as it reads">
+            <label title="Read the file at its own pace (to watch its video), or as fast as it reads">
               <input
                 type="checkbox"
                 checked={restartRealtime[p.id] ?? p.config.realtime}
@@ -103,13 +121,17 @@
               /> real time
             </label>
           {/if}
-          <button
-            class="remove"
-            onclick={(e) => {
-              e.stopPropagation();
-              if (confirm(`Remove probe "${p.config.name}"?`)) act(() => store.removeProbe(p.id));
-            }}>Remove</button
-          >
+          <label title="Write TS clips around Priority 1 and 2 alarms (on the server)">
+            <input
+              type="checkbox"
+              checked={restartCapture[p.id] ?? p.config.capture}
+              onclick={(e) => e.stopPropagation()}
+              onchange={(e) => (restartCapture[p.id] = e.currentTarget.checked)}
+            /> capture clips
+          </label>
+          {#if (restartCapture[p.id] ?? p.config.capture) !== p.config.capture || (isFile(p) && (restartRealtime[p.id] ?? p.config.realtime) !== p.config.realtime)}
+            <span class="amber">changed: press {p.state === 'Running' ? 'Restart' : 'Start'}</span>
+          {/if}
         </div>
       {/if}
     </div>
@@ -200,6 +222,14 @@
 
   .remove {
     margin-left: auto;
+  }
+
+  .options {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 4px 10px;
+    margin-top: 6px;
   }
 
   form {

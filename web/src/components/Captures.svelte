@@ -33,7 +33,8 @@
 <div class="captures">
   <div class="dim small">
     {#if !s.capture.enabled}
-      Capture is off for this probe (add it with "capture clips" ticked to record TS clips around Priority 1 and 2 alarms).
+      Capture is off for this probe. To record TS clips around Priority 1 and 2 alarms, tick "capture clips" under
+      the probe in the list and press Start (or Restart).
     {:else}
       Capturing: {s.capture.clips} clip{s.capture.clips === 1 ? '' : 's'}{s.capture.recording ? ', recording one now' : ''}{s.capture.heldOff
         ? `; ${formatCount(s.capture.heldOff)} repeats of an alarm captured less than 60 s before were skipped`
