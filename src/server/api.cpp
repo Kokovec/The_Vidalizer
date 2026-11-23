@@ -4,6 +4,8 @@
 
 #include <civetweb.h>
 
+#include <algorithm>
+#include <atomic>
 #include <charconv>
 #include <cstring>
 #include <mutex>
@@ -130,6 +132,7 @@ struct ApiServer::Impl {
     ProbeManager& probes;
     mg_context* ctx = nullptr;
     int port = 0;
+    std::atomic<bool> stopping{false}; // ends video streams, so mg_stop() can finish
 
     // WebSocket clients and what each is subscribed to.
     struct Client {
@@ -235,12 +238,38 @@ struct ApiServer::Impl {
                 std::string error;
                 if (what == "stop") {
                     probes.stop(id);
-                } else if (!probes.start(id, &error)) {
-                    sendError(conn, 400, error);
-                    return 400;
+                } else {
+                    // An optional body changes settings for this and later runs ({"realtime": true}).
+                    std::string body;
+                    if (!readBody(conn, ri, body)) {
+                        sendError(conn, 413, "request body too large");
+                        return 413;
+                    }
+                    Json changes;
+                    const bool haveChanges = body.find_first_not_of(" \t\r\n") != std::string::npos;
+                    if (haveChanges) {
+                        changes = Json::parse(body, nullptr, false);
+                        if (changes.is_discarded()) {
+                            sendError(conn, 400, "the body isn't JSON");
+                            return 400;
+                        }
+                    }
+                    if (!probes.start(id, &error, haveChanges ? &changes : nullptr)) {
+                        sendError(conn, 400, error);
+                        return 400;
+                    }
                 }
                 sendJson(conn, 200, *probes.summary(id));
                 return 200;
+            }
+            if (method == "GET" && what == "video.mjpg") return videoStream(conn, ri, id);
+            if (method == "GET" && what == "video.jpg") {
+                if (const auto jpeg = probes.latestPicture(id)) {
+                    sendBody(conn, 200, "image/jpeg", std::string_view(reinterpret_cast<const char*>(jpeg->data()), jpeg->size()));
+                    return 200;
+                }
+                sendError(conn, 404, "no picture (yet): open the video stream first");
+                return 404;
             }
             if (method == "GET" && what == "snapshot") {
                 if (const auto s = probes.snapshot(id)) {
@@ -265,6 +294,44 @@ struct ApiServer::Impl {
         }
         sendError(conn, 404, "no such API endpoint");
         return 404;
+    }
+
+    // MJPEG (multipart/x-mixed-replace): an <img> shows it as video in any browser.
+    // Holds one server thread per viewer for as long as it's open. A finished probe's
+    // last picture is resent every 2 s, which is also how a closed browser is noticed
+    // (the write fails); with no picture for 30 s the response ends (the page retries).
+    int videoStream(mg_connection* conn, const mg_request_info* ri, const std::string& id)
+    {
+        ProbeManager::VideoOptions o;
+        if (const auto pid = queryNumber(ri, "pid", 0x10000); pid < 0x2000) o.pid = static_cast<core::Pid>(pid);
+        o.maxWidth = static_cast<int>(std::min<std::uint64_t>(queryNumber(ri, "width", 960), 3840));
+        o.quality = static_cast<int>(std::clamp<std::uint64_t>(queryNumber(ri, "quality", 5), 1, 31));
+        o.fps = static_cast<int>(std::clamp<std::uint64_t>(queryNumber(ri, "fps", 10), 1, 30));
+        auto watch = probes.watchVideo(id, o);
+        if (!watch) {
+            sendError(conn, 404, "no such probe");
+            return 404;
+        }
+        mg_printf(conn, "HTTP/1.1 200 OK\r\nContent-Type: multipart/x-mixed-replace; boundary=vidframe\r\n"
+                        "Cache-Control: no-store\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n");
+        using clock = std::chrono::steady_clock;
+        std::vector<std::uint8_t> jpeg;
+        auto lastSent = clock::now();
+        while (!stopping) {
+            const bool fresh = watch->next(jpeg, std::chrono::milliseconds(200));
+            if (watch->closed()) break;
+            const auto now = clock::now();
+            if (!fresh) {
+                if (jpeg.empty() && now - lastSent > std::chrono::seconds(30)) break;
+                if (jpeg.empty() || now - lastSent < std::chrono::seconds(2)) continue;
+            }
+            if (mg_printf(conn, "--vidframe\r\nContent-Type: image/jpeg\r\nContent-Length: %llu\r\n\r\n",
+                          static_cast<unsigned long long>(jpeg.size())) <= 0 ||
+                mg_write(conn, jpeg.data(), jpeg.size()) <= 0 || mg_printf(conn, "\r\n") <= 0)
+                break; // the browser went away
+            lastSent = now;
+        }
+        return 200;
     }
 
     static bool readBody(mg_connection* conn, const mg_request_info* ri, std::string& body)
@@ -391,7 +458,7 @@ bool ApiServer::start(const Options& options, std::string* error)
     const std::string root = haveWeb ? utf8(options.webRoot) : std::string();
     // static_file_max_age 0: browsers revalidate (ETag) on every load. civetweb's default
     // (an hour) kept serving an old index.html, pointing at the old build's scripts.
-    std::vector<const char*> opts = {"listening_ports", options.listen.c_str(), "num_threads", "16",
+    std::vector<const char*> opts = {"listening_ports", options.listen.c_str(), "num_threads", "32", // video streams hold one each
                                      "enable_directory_listing", "no", "static_file_max_age", "0"};
     if (haveWeb) {
         opts.push_back("document_root");
@@ -399,6 +466,7 @@ bool ApiServer::start(const Options& options, std::string* error)
     }
     opts.push_back(nullptr);
 
+    impl_->stopping = false;
     mg_callbacks callbacks{};
     callbacks.log_message = [](const mg_connection*, const char* message) {
         core::coreLog()->warn("HTTP: {}", message);
@@ -426,6 +494,7 @@ bool ApiServer::start(const Options& options, std::string* error)
 void ApiServer::stop()
 {
     if (!impl_ || !impl_->ctx) return;
+    impl_->stopping = true;
     impl_->probes.setPumpListener(nullptr);
     mg_stop(impl_->ctx);
     impl_->ctx = nullptr;

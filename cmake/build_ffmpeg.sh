@@ -28,6 +28,7 @@ options=(
     --enable-parser=h264,hevc,mpegvideo
     --enable-decoder=mp1float,mp2float,mp3float,aac,aac_latm,ac3,eac3
     --enable-parser=mpegaudio,aac,aac_latm,ac3
+    --enable-encoder=mjpeg
     --enable-w32threads
 )
 if [ ! -f ffbuild/config.mak ] || [ "$(cat vid_options.txt 2>/dev/null)" != "${options[*]}" ]; then

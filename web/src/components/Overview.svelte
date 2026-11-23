@@ -16,7 +16,7 @@
     <table class="kv">
       <tbody>
         <tr><td>State</td><td class={s.state === 'Failed' ? 'red' : ''}>
-          {s.state}{#if progress !== null && running}{' '}<span class="dim">({(progress * 100).toFixed(0)}% read)</span>{/if}
+          {s.state}{' '}<span class="dim">(run {s.run})</span>{#if progress !== null && running}{' '}<span class="dim">({(progress * 100).toFixed(0)}% read)</span>{/if}
         </td></tr>
         {#if s.state === 'Failed' && store.selected?.startError}
           <tr><td>Error</td><td class="red wrap">{store.selected.startError}</td></tr>

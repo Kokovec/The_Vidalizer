@@ -7,10 +7,13 @@
 //   POST   /api/probes                       {"source", "name"?, "realtime"?, "priority3"?, "capture"?, "captureDir"?, "autostart"?}
 //   GET    /api/probes/{id}                  summary
 //   DELETE /api/probes/{id}
-//   POST   /api/probes/{id}/start            (re)start with fresh counters
+//   POST   /api/probes/{id}/start            (re)start with fresh counters; optional body {"realtime"?, "priority3"?, "capture"?, "captureDir"?, "name"?} changes settings first
 //   POST   /api/probes/{id}/stop
 //   GET    /api/probes/{id}/snapshot         everything the panels show
 //   GET    /api/probes/{id}/{alarms|errors|bitrates|clips}?since=SEQ&limit=N
+//   GET    /api/probes/{id}/video.mjpg?pid=N&width=960&quality=5&fps=10   MJPEG (multipart) for an <img>;
+//          decodes only while open. pid omitted: the first video stream.
+//   GET    /api/probes/{id}/video.jpg       the newest picture
 // WebSocket /ws: send {"subscribe": ["1", "2"]} or {"subscribe": "*"}. The server sends
 //   {"type": "hello", ...} on connect, {"type": "probes", "probes": [...]} every second,
 //   and for subscribed probes {"type": "snapshot", "probe", "data"} 5 times a second and

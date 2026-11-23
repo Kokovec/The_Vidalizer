@@ -246,8 +246,13 @@ class Store {
     void this.select(p.id);
   }
 
-  async startProbe(id: string) {
-    await api(`/api/probes/${id}/start`, { method: 'POST' });
+  // `changes`: settings for this and later runs, e.g. { realtime: true }.
+  async startProbe(id: string, changes?: Partial<Omit<ProbeConfig, 'source'>>) {
+    await api(`/api/probes/${id}/start`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: changes ? JSON.stringify(changes) : undefined,
+    });
     if (id === this.selectedId) void this.select(id);
   }
 

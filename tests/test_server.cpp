@@ -154,6 +154,76 @@ TEST_CASE("server: probes run files side by side; events are buffered with seq n
     CHECK_FALSE(probes.snapshot("nope"));
 }
 
+TEST_CASE("server: video as JPEG while someone watches")
+{
+    server::ProbeManager probes;
+    server::ProbeConfig c;
+    c.source = kClip; // H.264 320x180, 1 s
+    c.realtime = true;
+    c.autostart = false;
+    const auto id = probes.add(c);
+    REQUIRE(id);
+    CHECK_FALSE(probes.latestPicture(*id)); // nobody watched: nothing decoded
+
+    server::ProbeManager::VideoOptions o;
+    o.maxWidth = 160;
+    auto watch = probes.watchVideo(*id, o);
+    REQUIRE(watch);
+    REQUIRE(probes.start(*id));
+    std::vector<std::uint8_t> jpeg;
+    bool got = false;
+    for (int i = 0; i < 50 && !got; ++i) got = watch->next(jpeg, 100ms);
+    REQUIRE(got);
+    REQUIRE(jpeg.size() > 100);
+    CHECK(jpeg[0] == 0xFF); // JPEG SOI
+    CHECK(jpeg[1] == 0xD8);
+    const auto snap = probes.snapshot(*id);
+    CHECK((*snap)["video"]["viewers"] == 1);
+    CHECK((*snap)["video"]["codec"] == "H.264/AVC");
+    CHECK((*snap)["programs"][0]["pmt"]["streams"][0]["video"] == "H.264/AVC");
+
+    watch.reset(); // the last viewer: decoding stops, the last picture stays
+    CHECK(probes.snapshot(*id)->at("video")["pid"].is_null());
+    CHECK(probes.latestPicture(*id));
+    CHECK_FALSE(probes.watchVideo("99", o));
+
+    // Removing the probe ends a viewer's wait.
+    auto again = probes.watchVideo(*id, o);
+    REQUIRE(again);
+    CHECK(probes.remove(*id));
+    CHECK_FALSE(again->next(jpeg, 100ms));
+    CHECK(again->closed());
+}
+
+TEST_CASE("server: a restart can change settings (not the source)")
+{
+    server::ProbeConfig c;
+    c.source = "f.ts";
+    std::string error;
+    REQUIRE(server::applyProbeChanges(c, {{"realtime", true}, {"priority3", "off"}}, &error));
+    CHECK(c.realtime);
+    CHECK(c.priority3 == core::Priority3Mode::Off);
+    CHECK_FALSE(server::applyProbeChanges(c, {{"source", "g.ts"}}, &error));
+    CHECK_FALSE(server::applyProbeChanges(c, {{"realtime", "yes"}}, &error)); // wrong type
+    CHECK_FALSE(server::applyProbeChanges(c, {{"priority3", "maybe"}}, &error));
+    CHECK(c.source == "f.ts");
+    CHECK(c.realtime); // a rejected change leaves the config as it was
+
+    server::ProbeManager probes;
+    server::ProbeConfig clip;
+    clip.source = kClip;
+    const auto id = probes.add(clip);
+    REQUIRE(id);
+    REQUIRE(waitFor([&] { return probes.summary(*id)->at("state") == "Finished"; }));
+    const server::Json changes = {{"realtime", true}};
+    REQUIRE(probes.start(*id, &error, &changes));
+    const auto s = probes.summary(*id);
+    CHECK((*s)["run"] == 2);
+    CHECK((*s)["config"]["realtime"] == true);
+    CHECK((*s)["state"] == "Running"); // a 1 s clip in real time
+    CHECK((*s)["startedAt"].get<std::int64_t>() > 0);
+}
+
 TEST_CASE("server: a probe that can't start keeps its error")
 {
     server::ProbeManager probes;

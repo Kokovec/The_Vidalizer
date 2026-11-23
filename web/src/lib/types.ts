@@ -23,6 +23,7 @@ export interface ProbeSummary {
   id: string;
   config: ProbeConfig;
   run: number;
+  startedAt: number; // wall clock of the latest start, ms since 1970 (0: never started)
   state: SessionState;
   startError: string;
   inSync: boolean;
@@ -64,6 +65,7 @@ export interface StreamInfo {
   streamTypeName: string;
   description: string;
   audio?: string;
+  video?: string; // codec name, when the server can decode it for the video view
 }
 
 export interface ProgramInfo {
@@ -133,6 +135,23 @@ export interface Snapshot {
   srt: SrtInfo | null;
   dvbNetwork: { networkId: number; name: string } | null;
   capture: { enabled: boolean; recording: boolean; clips: number; heldOff: number };
+  video: VideoInfo;
+}
+
+export interface VideoInfo {
+  viewers: number;
+  wantedPid: number | null;
+  pid: number | null; // decoding (only while someone watches)
+  codec?: string;
+  profile?: string;
+  width?: number;
+  height?: number;
+  interlaced?: boolean;
+  fps?: number;
+  frames?: number;
+  corruptFrames?: number;
+  decodeErrors?: number;
+  lastError?: string;
 }
 
 export interface ErrorEvent {

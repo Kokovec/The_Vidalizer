@@ -9,10 +9,12 @@
   import Pids from './components/Pids.svelte';
   import Bitrate from './components/Bitrate.svelte';
   import Captures from './components/Captures.svelte';
+  import Video from './components/Video.svelte';
 
-  type Tab = 'alarms' | 'pids' | 'bitrate' | 'captures';
+  type Tab = 'alarms' | 'video' | 'pids' | 'bitrate' | 'captures';
   const tabs: { id: Tab; label: string }[] = [
     { id: 'alarms', label: 'Alarms' },
+    { id: 'video', label: 'Video' },
     { id: 'pids', label: 'PIDs' },
     { id: 'bitrate', label: 'Bitrate' },
     { id: 'captures', label: 'Captures' },
@@ -40,7 +42,20 @@
   });
 
   onMount(() => store.connect());
+
+  // A panel that throws shows this instead of taking the whole page down (a duplicate
+  // key in one list once left the app stuck at "Loading").
+  function report(error: unknown) {
+    console.error('Panel failed:', error);
+  }
 </script>
+
+{#snippet broken(error: unknown, reset: () => void)}
+  <div class="panel failed">
+    <p class="red">This panel failed: {(error as Error)?.message ?? String(error)}</p>
+    <button onclick={reset}>Try again</button>
+  </div>
+{/snippet}
 
 <div class="layout">
   <header>
@@ -58,8 +73,12 @@
   <main>
     {#if store.selectedId && store.snapshot}
       <div class="grid">
-        <div class="overview"><Overview snapshot={store.snapshot} /></div>
-        <div class="tr"><Tr101290 snapshot={store.snapshot} /></div>
+        <div class="overview">
+          <svelte:boundary onerror={report}><Overview snapshot={store.snapshot} />{#snippet failed(e, reset)}{@render broken(e, reset)}{/snippet}</svelte:boundary>
+        </div>
+        <div class="tr">
+          <svelte:boundary onerror={report}><Tr101290 snapshot={store.snapshot} />{#snippet failed(e, reset)}{@render broken(e, reset)}{/snippet}</svelte:boundary>
+        </div>
         <section class="panel bottom">
           <nav>
             {#each tabs as t (t.id)}
@@ -76,8 +95,12 @@
             {/each}
           </nav>
           <div class="panel-body tab-body">
+            <svelte:boundary onerror={report}>
+            {#snippet failed(e, reset)}{@render broken(e, reset)}{/snippet}
             {#if tab === 'alarms'}
               <Alarms snapshot={store.snapshot} />
+            {:else if tab === 'video'}
+              <Video snapshot={store.snapshot} />
             {:else if tab === 'pids'}
               <Pids snapshot={store.snapshot} />
             {:else if tab === 'bitrate'}
@@ -85,6 +108,7 @@
             {:else}
               <Captures snapshot={store.snapshot} />
             {/if}
+            </svelte:boundary>
           </div>
         </section>
       </div>
@@ -207,6 +231,11 @@
 
   .empty {
     padding: 24px;
+  }
+
+  .failed {
+    padding: 12px;
+    flex: 1;
   }
 
   @media (max-width: 900px) {

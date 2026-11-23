@@ -95,6 +95,32 @@ std::optional<ProbeConfig> probeConfigFromJson(const Json& j, std::string* error
     return c;
 }
 
+bool applyProbeChanges(ProbeConfig& c, const Json& j, std::string* error)
+{
+    auto fail = [&](std::string why) {
+        if (error) *error = std::move(why);
+        return false;
+    };
+    if (!j.is_object()) return fail("expected a JSON object");
+    if (j.contains("source")) return fail("a probe's source can't change: add a new probe");
+    ProbeConfig next = c;
+    try {
+        if (j.contains("realtime")) next.realtime = j["realtime"].get<bool>();
+        if (j.contains("capture")) next.capture = j["capture"].get<bool>();
+        if (j.contains("captureDir")) next.captureDir = cleanSource(j["captureDir"].get<std::string>());
+        if (j.contains("name") && !j["name"].get<std::string>().empty()) next.name = j["name"].get<std::string>();
+        if (j.contains("priority3")) {
+            const auto p3 = priority3FromName(j["priority3"].get<std::string>());
+            if (!p3) return fail("\"priority3\" must be \"auto\", \"on\" or \"off\"");
+            next.priority3 = *p3;
+        }
+    } catch (const Json::exception& e) {
+        return fail(std::string("bad field type: ") + e.what());
+    }
+    c = std::move(next);
+    return true;
+}
+
 std::optional<EventKind> eventKindFromName(std::string_view name)
 {
     if (name == "alarms") return EventKind::Alarms;
@@ -102,6 +128,194 @@ std::optional<EventKind> eventKindFromName(std::string_view name)
     if (name == "bitrates") return EventKind::Bitrates;
     if (name == "clips") return EventKind::Clips;
     return std::nullopt;
+}
+
+// ---------------------------------------------------------------------------
+// Video: the session's packet tap feeds a decoder while someone watches; a thread
+// encodes the newest picture as JPEG at up to `fps` a second for the viewers.
+
+struct ProbeManager::VideoWatch::Video {
+    video::VideoDecoder decoder;
+    const app::Session* session = nullptr;
+    std::atomic<int> viewers{0};
+    std::atomic<int> wantedPid{-1}; // -1: the first video stream
+    std::atomic<bool> drained{false}; // endOfStream() sent for the finished file
+
+    std::mutex mutex; // guards the fields below
+    std::condition_variable cv; // new picture, stop, close
+    std::vector<std::uint8_t> jpeg;
+    std::uint64_t seq = 0; // pictures encoded
+    bool closing = false;
+    VideoOptions options;
+    std::uint64_t generation = 0; // the encoder thread runs while this is unchanged
+    std::thread thread;
+
+    // Session worker thread, every packet.
+    void tap(std::span<const std::uint8_t> packet, core::Pid pid, std::uint8_t streamType)
+    {
+        if (viewers.load(std::memory_order_relaxed) == 0) return;
+        if (!decoder.pid()) {
+            const int want = wantedPid.load();
+            const bool match = want < 0 ? video::codecForStreamType(streamType) != video::Codec::None
+                                        : pid == static_cast<core::Pid>(want);
+            if (!match || !decoder.start(pid, streamType)) return;
+            if (viewers.load() == 0) { // the last viewer left meanwhile
+                decoder.stop();
+                return;
+            }
+            drained = false;
+            core::coreLog()->debug("Video: decoding PID {:#06x} for the web UI", pid);
+        }
+        decoder.pushPacket(packet, pid);
+    }
+
+    bool addViewer(const VideoOptions& o)
+    {
+        std::lock_guard lock(mutex);
+        if (closing) return false;
+        ++viewers;
+        options = o;
+        options.fps = std::clamp(o.fps, 1, 30);
+        const int want = o.pid ? static_cast<int>(*o.pid) : -1;
+        if (wantedPid.exchange(want) != want) decoder.stop(); // the tap restarts it on the wanted PID
+        if (!thread.joinable()) {
+            const std::uint64_t gen = ++generation;
+            thread = std::thread([this, gen] { encodeLoop(gen); });
+        }
+        return true;
+    }
+
+    void removeViewer()
+    {
+        std::thread t;
+        {
+            std::lock_guard lock(mutex);
+            if (--viewers > 0) return;
+            ++generation;
+            t = std::move(thread);
+        }
+        cv.notify_all();
+        if (t.joinable()) t.join();
+        decoder.stop(); // nobody watching: no decoding
+    }
+
+    void encodeLoop(std::uint64_t gen)
+    {
+        video::JpegEncoder encoder;
+        video::Picture picture;
+        std::vector<std::uint8_t> buffer;
+        for (;;) {
+            VideoOptions o;
+            {
+                std::unique_lock lock(mutex);
+                const auto interval = std::chrono::milliseconds(1000 / std::max(1, options.fps));
+                cv.wait_for(lock, interval, [&] { return generation != gen || closing; });
+                if (generation != gen || closing) return;
+                o = options;
+            }
+            // A file read to its end: the decoder still holds a few pictures.
+            if (session && session->state() == app::SessionState::Finished && decoder.pid() && !drained.exchange(true))
+                decoder.endOfStream();
+            if (!decoder.takePicture(picture)) continue;
+            if (!encoder.encode(picture, o.maxWidth, o.quality, buffer)) continue;
+            {
+                std::lock_guard lock(mutex);
+                jpeg.swap(buffer);
+                ++seq;
+            }
+            cv.notify_all();
+        }
+    }
+
+    // A new run: start over (the tap picks the PID again).
+    void reset()
+    {
+        decoder.stop();
+        drained = false;
+        std::lock_guard lock(mutex);
+        jpeg.clear();
+    }
+
+    // The probe is going: stop for good; viewers see closed().
+    void close()
+    {
+        std::thread t;
+        {
+            std::lock_guard lock(mutex);
+            closing = true;
+            ++generation;
+            t = std::move(thread);
+            session = nullptr;
+        }
+        cv.notify_all();
+        if (t.joinable()) t.join();
+        decoder.stop();
+    }
+};
+
+ProbeManager::VideoWatch::~VideoWatch() { v_->removeViewer(); }
+
+bool ProbeManager::VideoWatch::next(std::vector<std::uint8_t>& jpeg, std::chrono::milliseconds timeout)
+{
+    std::unique_lock lock(v_->mutex);
+    v_->cv.wait_for(lock, timeout, [&] { return (v_->seq > seq_ && !v_->jpeg.empty()) || v_->closing; });
+    if (v_->closing || v_->seq <= seq_ || v_->jpeg.empty()) return false;
+    jpeg = v_->jpeg;
+    seq_ = v_->seq;
+    return true;
+}
+
+bool ProbeManager::VideoWatch::closed() const
+{
+    std::lock_guard lock(v_->mutex);
+    return v_->closing;
+}
+
+std::unique_ptr<ProbeManager::VideoWatch> ProbeManager::watchVideo(const std::string& id, const VideoOptions& options)
+{
+    const auto p = find(id);
+    if (!p || !p->video->addViewer(options)) return nullptr;
+    return std::unique_ptr<VideoWatch>(new VideoWatch(p->video));
+}
+
+std::optional<std::vector<std::uint8_t>> ProbeManager::latestPicture(const std::string& id) const
+{
+    const auto p = find(id);
+    if (!p) return std::nullopt;
+    std::lock_guard lock(p->video->mutex);
+    if (p->video->jpeg.empty()) return std::nullopt;
+    return p->video->jpeg;
+}
+
+Json ProbeManager::videoJson(const VideoWatch::Video& v)
+{
+    // pid() is current at once; the stats are updated by the decoder thread, later.
+    const auto active = v.decoder.pid();
+    const video::DecoderStats s = v.decoder.stats();
+    Json j = {{"viewers", v.viewers.load()},
+              {"wantedPid", v.wantedPid.load() < 0 ? Json(nullptr) : Json(v.wantedPid.load())},
+              {"pid", active ? Json(*active) : Json(nullptr)}};
+    if (active) {
+        j["codec"] = video::codecName(s.codec);
+        j["profile"] = s.profile;
+        j["pixelFormat"] = s.pixelFormat;
+        j["width"] = s.width;
+        j["height"] = s.height;
+        j["displayAspect"] = s.displayAspect;
+        j["interlaced"] = s.interlaced;
+        j["fps"] = s.framesPerSecond;
+        j["frames"] = s.frames;
+        j["keyFrames"] = s.keyFrames;
+        j["corruptFrames"] = s.corruptFrames;
+        j["decodeErrors"] = s.decodeErrors;
+        j["lastError"] = s.lastError;
+    }
+    return j;
+}
+
+ProbeManager::Probe::~Probe()
+{
+    if (video) video->close();
 }
 
 // ---------------------------------------------------------------------------
@@ -160,6 +374,10 @@ std::optional<std::string> ProbeManager::add(ProbeConfig config, std::string* er
         return std::nullopt;
     }
     auto p = std::make_shared<Probe>();
+    p->video = std::make_shared<VideoWatch::Video>();
+    p->video->session = &p->session;
+    p->session.setPacketTap([v = p->video.get()](std::span<const std::uint8_t> packet, core::Pid pid,
+                                                 std::uint8_t streamType, core::Time) { v->tap(packet, pid, streamType); });
     {
         std::lock_guard lock(mutex_);
         p->id = std::to_string(nextId_++);
@@ -190,12 +408,16 @@ bool ProbeManager::remove(const std::string& id)
     return true;
 }
 
-bool ProbeManager::start(const std::string& id, std::string* error)
+bool ProbeManager::start(const std::string& id, std::string* error, const Json* changes)
 {
     const auto p = find(id);
     if (!p) {
         if (error) *error = "no such probe";
         return false;
+    }
+    if (changes) {
+        std::lock_guard lock(p->mutex);
+        if (!applyProbeChanges(p->config, *changes, error)) return false;
     }
     return startProbe(*p, error);
 }
@@ -228,7 +450,11 @@ bool ProbeManager::startProbe(Probe& p, std::string* error)
     {
         std::lock_guard lock(p.mutex);
         p.session.stop();
+        p.video->reset();
         ++p.run;
+        p.startedAt = std::chrono::duration_cast<std::chrono::milliseconds>(
+                          std::chrono::system_clock::now().time_since_epoch())
+                          .count();
         p.startError.clear();
         p.alarms.clear();
         p.errors.clear();
@@ -281,6 +507,7 @@ Json ProbeManager::summaryOf(const Probe& p)
     return {{"id", p.id},
             {"config", toJson(p.config)},
             {"run", p.run},
+            {"startedAt", p.startedAt},
             {"state", app::stateName(s.state)},
             {"startError", p.startError},
             {"inSync", s.inSync},
@@ -320,6 +547,7 @@ std::optional<Json> ProbeManager::snapshot(const std::string& id) const
     std::lock_guard lock(p->mutex);
     j["id"] = p->id;
     j["run"] = p->run;
+    j["video"] = videoJson(*p->video);
     return j;
 }
 

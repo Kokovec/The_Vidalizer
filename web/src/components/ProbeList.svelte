@@ -10,6 +10,17 @@
   let error = $state('');
   let busy = $state(false);
 
+  // Real time for the next start of a file probe, by probe id (default: as configured).
+  let restartRealtime = $state<Record<string, boolean>>({});
+  const isFile = (p: ProbeSummary) => !/^(udp|rtp|srt):\/\//i.test(p.config.source);
+
+  function startedText(p: ProbeSummary): string {
+    if (!p.startedAt) return '';
+    const t = new Date(p.startedAt);
+    const today = t.toDateString() === new Date().toDateString();
+    return `run ${p.run}, started ${today ? t.toLocaleTimeString() : t.toLocaleString()}`;
+  }
+
   // Red: a Priority 1 alarm is active; amber: a lower one; green: none; grey: not running.
   function status(p: ProbeSummary): string {
     if (p.state === 'Failed') return 'red';
@@ -62,6 +73,7 @@
         <span class="rate mono dim">{p.state === 'Running' ? formatBitrate(p.bitrate) : p.state}</span>
       </div>
       <div class="source dim" title={p.config.source}>{p.config.source}</div>
+      {#if p.startedAt}<div class="dim small">{startedText(p)}{isFile(p) && !p.config.realtime ? ' (as fast as it reads)' : ''}</div>{/if}
       {#if p.startError}
         <div class="red small">{p.startError}</div>
       {:else if p.activeAlarms > 0}
@@ -72,9 +84,25 @@
           {#if p.state === 'Running'}
             <button onclick={(e) => { e.stopPropagation(); act(() => store.stopProbe(p.id)); }}>Stop</button>
           {/if}
-          <button onclick={(e) => { e.stopPropagation(); act(() => store.startProbe(p.id)); }}>
+          <button
+            onclick={(e) => {
+              e.stopPropagation();
+              const realtime = restartRealtime[p.id] ?? p.config.realtime;
+              act(() => store.startProbe(p.id, isFile(p) ? { realtime } : undefined));
+            }}
+          >
             {p.state === 'Running' ? 'Restart' : 'Start'}
           </button>
+          {#if isFile(p)}
+            <label class="small" title="Read the file at its own pace (to watch its video), or as fast as it reads">
+              <input
+                type="checkbox"
+                checked={restartRealtime[p.id] ?? p.config.realtime}
+                onclick={(e) => e.stopPropagation()}
+                onchange={(e) => (restartRealtime[p.id] = e.currentTarget.checked)}
+              /> real time
+            </label>
+          {/if}
           <button
             class="remove"
             onclick={(e) => {
@@ -165,6 +193,7 @@
 
   .actions {
     display: flex;
+    align-items: center;
     gap: 6px;
     margin-top: 6px;
   }

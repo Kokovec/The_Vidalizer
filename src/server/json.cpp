@@ -3,6 +3,7 @@
 #include "core/describe.h"
 #include "core/psi.h"
 #include "core/si.h"
+#include "video/video_decoder.h"
 
 namespace vid::server {
 
@@ -61,6 +62,8 @@ Json toJson(const core::ElementaryStream& es)
               {"streamTypeName", core::streamTypeName(es.streamType)},
               {"description", core::describeStream(es)}};
     if (coding != core::AudioCoding::None) j["audio"] = core::audioCodingName(coding);
+    if (const auto codec = video::codecForStreamType(es.streamType); codec != video::Codec::None)
+        j["video"] = video::codecName(codec); // decodable for the video view
     return j;
 }
 

@@ -5,6 +5,8 @@
 
 #include "app/session.h"
 #include "server/json.h"
+#include "video/jpeg_encoder.h"
+#include "video/video_decoder.h"
 
 #include <atomic>
 #include <chrono>
@@ -37,6 +39,8 @@ Json toJson(const ProbeConfig& c);
 std::string cleanSource(std::string_view s);
 // From an API request body: "source" is required; the rest default as above.
 std::optional<ProbeConfig> probeConfigFromJson(const Json& j, std::string* error);
+// Applies the settings in `changes` that may change between runs (not the source).
+bool applyProbeChanges(ProbeConfig& c, const Json& changes, std::string* error);
 
 // The event kinds a probe buffers.
 enum class EventKind { Alarms, Errors, Bitrates, Clips };
@@ -66,8 +70,10 @@ public:
     // config). A start failure isn't one: the probe stays, with the error in its summary.
     std::optional<std::string> add(ProbeConfig config, std::string* error = nullptr);
     bool remove(const std::string& id);
-    // (Re)starts with fresh counters; false if there's no such probe or it failed to start.
-    bool start(const std::string& id, std::string* error = nullptr);
+    // (Re)starts with fresh counters; false if there's no such probe, `changes` are
+    // invalid, or it failed to start. `changes` (optional): settings for this and later
+    // runs: "realtime", "priority3", "capture", "captureDir", "name" (not the source).
+    bool start(const std::string& id, std::string* error = nullptr, const Json* changes = nullptr);
     bool stop(const std::string& id);
 
     Json list() const;                                   // summaries, in id order
@@ -76,6 +82,36 @@ public:
     // Buffered events with seq > since, at most `limit`: {"run", "events": [...], "next"}.
     std::optional<Json> events(const std::string& id, EventKind kind, std::uint64_t since, std::size_t limit) const;
     std::vector<std::string> ids() const;
+
+    // ---- Video: a probe's pictures as JPEG, decoded only while someone watches ----
+    struct VideoOptions {
+        std::optional<core::Pid> pid; // nullopt: the first video stream
+        int maxWidth = 960;           // scaled down to this (0 = full size)
+        int quality = 5;              // JPEG qscale 1-31, lower is better
+        int fps = 10;                 // at most this many pictures a second
+    };
+    // A viewer: while it exists the probe decodes and encodes. Not thread-safe.
+    class VideoWatch {
+    public:
+        ~VideoWatch();
+        VideoWatch(const VideoWatch&) = delete;
+        VideoWatch& operator=(const VideoWatch&) = delete;
+        // Waits up to `timeout` for a picture newer than the last one returned; false
+        // if none came (or the probe is going away: see closed()).
+        bool next(std::vector<std::uint8_t>& jpeg, std::chrono::milliseconds timeout);
+        bool closed() const;
+
+    private:
+        friend class ProbeManager;
+        struct Video;
+        explicit VideoWatch(std::shared_ptr<Video> v) : v_(std::move(v)) {}
+        std::shared_ptr<Video> v_;
+        std::uint64_t seq_ = 0;
+    };
+    // nullptr if there's no such probe. Another PID than the one decoding restarts the decoder.
+    std::unique_ptr<VideoWatch> watchVideo(const std::string& id, const VideoOptions& options);
+    // The newest picture as JPEG, if there is one (only while or after someone watched).
+    std::optional<std::vector<std::uint8_t>> latestPicture(const std::string& id) const;
 
     // Drains every probe's session once. The pump thread calls it; tests may too.
     PumpResult pump();
@@ -93,11 +129,15 @@ private:
     struct Probe {
         std::string id;
         ProbeConfig config;
+        // Before the session: it outlives the session's worker, which feeds it packets.
+        std::shared_ptr<VideoWatch::Video> video;
         app::Session session;
         mutable std::mutex mutex; // guards the fields below
         std::string startError;
         std::uint64_t run = 0;    // starts so far: clients reset their views when it changes
+        std::int64_t startedAt = 0; // wall clock of the latest start, ms since 1970
         Buffer alarms, errors, bitrates, clips;
+        ~Probe(); // closes the video before the session goes
         Buffer& buffer(EventKind k);
         const Buffer& buffer(EventKind k) const;
     };
@@ -105,6 +145,7 @@ private:
     std::shared_ptr<Probe> find(const std::string& id) const;
     bool startProbe(Probe& p, std::string* error);
     static Json summaryOf(const Probe& p);
+    static Json videoJson(const VideoWatch::Video& v);
 
     mutable std::mutex mutex_; // guards probes_, nextId_, listener_
     std::map<std::uint64_t, std::shared_ptr<Probe>> probes_; // by id (ids are decimal numbers in the API)

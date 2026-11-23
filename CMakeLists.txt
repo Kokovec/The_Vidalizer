@@ -187,6 +187,7 @@ vid_warnings(vidalizer_core)
 add_library(vidalizer_video STATIC
   src/video/audio_decoder.cpp
   src/video/ffmpeg_common.cpp
+  src/video/jpeg_encoder.cpp
   src/video/video_decoder.cpp
 )
 target_include_directories(vidalizer_video PUBLIC src)
@@ -270,7 +271,7 @@ add_library(vidalizer_server STATIC
   src/server/probes.cpp
 )
 target_include_directories(vidalizer_server PUBLIC src)
-target_link_libraries(vidalizer_server PUBLIC vidalizer_app vidalizer_core nlohmann_json::nlohmann_json vid_civetweb)
+target_link_libraries(vidalizer_server PUBLIC vidalizer_app vidalizer_core vidalizer_video nlohmann_json::nlohmann_json vid_civetweb)
 vid_warnings(vidalizer_server)
 
 add_executable(vidalizer-server src/server/main.cpp)
