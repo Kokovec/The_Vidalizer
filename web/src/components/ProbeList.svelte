@@ -1,0 +1,202 @@
+<script lang="ts">
+  import { store } from '../lib/state.svelte.ts';
+  import { formatBitrate } from '../lib/format.ts';
+  import type { ProbeSummary } from '../lib/types.ts';
+
+  let source = $state('');
+  let name = $state('');
+  let realtime = $state(false);
+  let capture = $state(false);
+  let error = $state('');
+  let busy = $state(false);
+
+  // Red: a Priority 1 alarm is active; amber: a lower one; green: none; grey: not running.
+  function status(p: ProbeSummary): string {
+    if (p.state === 'Failed') return 'red';
+    if (p.worstActivePriority === 1) return 'red';
+    if (p.worstActivePriority > 1) return 'amber';
+    if (p.state !== 'Running' && p.state !== 'Finished') return 'grey';
+    return 'green';
+  }
+
+  async function add(e: SubmitEvent) {
+    e.preventDefault();
+    error = '';
+    busy = true;
+    try {
+      // Pasted paths often come quoted (Windows "Copy as path"); the server strips them too.
+      const clean = source.trim().replace(/^(["'])(.*)\1$/, '$2');
+      await store.addProbe({ source: clean, name: name.trim(), realtime, capture });
+      source = '';
+      name = '';
+    } catch (err) {
+      error = (err as Error).message;
+    } finally {
+      busy = false;
+    }
+  }
+
+  async function act(fn: () => Promise<unknown>) {
+    try {
+      await fn();
+    } catch (err) {
+      error = (err as Error).message;
+    }
+  }
+</script>
+
+<div class="list">
+  <h2>Probes ({store.probes.length})</h2>
+  {#each store.probes as p (p.id)}
+    <div
+      class="probe"
+      class:selected={p.id === store.selectedId}
+      role="button"
+      tabindex="0"
+      onclick={() => store.select(p.id)}
+      onkeydown={(e) => (e.key === 'Enter' || e.key === ' ') && store.select(p.id)}
+    >
+      <div class="line">
+        <span class="dot {status(p)}"></span>
+        <span class="name">{p.config.name}</span>
+        <span class="rate mono dim">{p.state === 'Running' ? formatBitrate(p.bitrate) : p.state}</span>
+      </div>
+      <div class="source dim" title={p.config.source}>{p.config.source}</div>
+      {#if p.startError}
+        <div class="red small">{p.startError}</div>
+      {:else if p.activeAlarms > 0}
+        <div class="small {status(p)}">{p.activeAlarms} active alarm{p.activeAlarms === 1 ? '' : 's'}</div>
+      {/if}
+      {#if p.id === store.selectedId}
+        <div class="actions">
+          {#if p.state === 'Running'}
+            <button onclick={(e) => { e.stopPropagation(); act(() => store.stopProbe(p.id)); }}>Stop</button>
+          {/if}
+          <button onclick={(e) => { e.stopPropagation(); act(() => store.startProbe(p.id)); }}>
+            {p.state === 'Running' ? 'Restart' : 'Start'}
+          </button>
+          <button
+            class="remove"
+            onclick={(e) => {
+              e.stopPropagation();
+              if (confirm(`Remove probe "${p.config.name}"?`)) act(() => store.removeProbe(p.id));
+            }}>Remove</button
+          >
+        </div>
+      {/if}
+    </div>
+  {/each}
+
+  <form onsubmit={add}>
+    <h3>Add a probe</h3>
+    <input bind:value={source} placeholder="file path, or udp://, rtp://, srt:// URL" required />
+    <input bind:value={name} placeholder="name (optional)" />
+    <div class="opts">
+      <label title="Files: read at the stream's own rate (network inputs always are)">
+        <input type="checkbox" bind:checked={realtime} /> real time
+      </label>
+      <label title="Write TS clips around Priority 1 and 2 alarms">
+        <input type="checkbox" bind:checked={capture} /> capture clips
+      </label>
+      <button disabled={busy || !source.trim()}>Add</button>
+    </div>
+    {#if error}<div class="red small">{error}</div>{/if}
+  </form>
+</div>
+
+<style>
+  .list {
+    display: flex;
+    flex-direction: column;
+  }
+
+  h2 {
+    margin: 0;
+    padding: 8px 12px;
+    font-size: 13px;
+    font-weight: 600;
+    color: var(--dim);
+  }
+
+  .probe {
+    padding: 6px 12px;
+    border-left: 3px solid transparent;
+    cursor: pointer;
+  }
+
+  .probe:hover {
+    background: var(--row-alt);
+  }
+
+  .probe.selected {
+    background: var(--panel-head);
+    border-left-color: var(--accent);
+  }
+
+  .line {
+    display: flex;
+    align-items: baseline;
+    gap: 8px;
+  }
+
+  .name {
+    font-weight: 600;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .rate {
+    margin-left: auto;
+    font-size: 12px;
+    white-space: nowrap;
+  }
+
+  .source {
+    font-size: 12px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .small {
+    font-size: 12px;
+  }
+
+  .actions {
+    display: flex;
+    gap: 6px;
+    margin-top: 6px;
+  }
+
+  .remove {
+    margin-left: auto;
+  }
+
+  form {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    padding: 12px;
+    border-top: 1px solid var(--border);
+    margin-top: 8px;
+  }
+
+  h3 {
+    margin: 0;
+    font-size: 13px;
+    font-weight: 600;
+    color: var(--dim);
+  }
+
+  .opts {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    flex-wrap: wrap;
+  }
+
+  .opts button {
+    margin-left: auto;
+  }
+</style>

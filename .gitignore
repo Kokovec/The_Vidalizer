@@ -3,3 +3,5 @@ build/
 *.exe
 *.o
 vidalizer_layout.ini
+web/node_modules/
+web/dist/

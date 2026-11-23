@@ -574,15 +574,21 @@ void App::pollSession()
             uiLog()->debug("{} captured clip(s) no longer in the folder; removed from the list", before - clips_.size());
     }
 
-    // Errors before alarms: a run's clear is then always seen after the errors before
-    // it, and errors after a clear (time > closedAt) start a new row.
+    // Errors drained before alarms (a clear then never arrives ahead of its run's errors),
+    // then applied merged by time, an error before an alarm at the same time: a clear
+    // ends its run before any later error in the same poll can join it.
     std::vector<core::ErrorEvent> errors;
     session_.drainErrors(errors);
-    for (const auto& e : errors) addError(e);
     const std::size_t alarmsBefore = alarmHistory_.size();
     session_.drainAlarms(alarmHistory_);
-    for (std::size_t i = alarmsBefore; i < alarmHistory_.size(); ++i)
-        if (alarmHistory_[i].transition == core::AlarmTransition::Cleared) endErrorRun(alarmHistory_[i]);
+    for (std::size_t i = 0, j = alarmsBefore; i < errors.size() || j < alarmHistory_.size();) {
+        if (j >= alarmHistory_.size() || (i < errors.size() && errors[i].time <= alarmHistory_[j].time)) {
+            addError(errors[i++]);
+        } else {
+            if (alarmHistory_[j].transition == core::AlarmTransition::Cleared) endErrorRun(alarmHistory_[j]);
+            ++j;
+        }
+    }
     if (alarmHistory_.size() > kMaxAlarmHistory)
         alarmHistory_.erase(alarmHistory_.begin(),
                             alarmHistory_.begin() + static_cast<std::ptrdiff_t>(alarmHistory_.size() - kMaxAlarmHistory));

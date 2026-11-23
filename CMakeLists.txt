@@ -234,6 +234,52 @@ vid_static_runtime(vidalizer-cli)
 target_link_libraries(vidalizer-cli PRIVATE vidalizer_core vidalizer_app)
 
 # ---------------------------------------------------------------------------
+# Server: runs probes (one Session each) headless and serves them over HTTP and
+# WebSocket for the web UI (src/server)
+# ---------------------------------------------------------------------------
+enable_language(C) # civetweb
+# civetweb (MIT): HTTP + WebSocket server. Built here from its sources (its own
+# CMake is skipped: SOURCE_SUBDIR doesn't exist), without TLS/CGI/Lua for now.
+FetchContent_Declare(civetweb
+  GIT_REPOSITORY https://github.com/civetweb/civetweb.git
+  GIT_TAG        v1.16
+  GIT_SHALLOW    TRUE
+  SOURCE_SUBDIR  vid-no-cmake
+)
+FetchContent_Declare(nlohmann_json
+  URL https://github.com/nlohmann/json/releases/download/v3.11.3/json.tar.xz
+  URL_HASH SHA256=d6c65aca6b1ed68e7a182f4757257b107ae403032760ed6ef121c9d55e81757d
+)
+set(JSON_Install OFF CACHE BOOL "" FORCE)
+FetchContent_MakeAvailable(civetweb nlohmann_json)
+
+add_library(vid_civetweb STATIC
+  ${civetweb_SOURCE_DIR}/src/civetweb.c
+  ${civetweb_SOURCE_DIR}/src/CivetServer.cpp
+)
+target_include_directories(vid_civetweb SYSTEM PUBLIC ${civetweb_SOURCE_DIR}/include)
+target_compile_definitions(vid_civetweb PUBLIC USE_WEBSOCKET USE_IPV6 NO_SSL NO_CGI)
+target_compile_options(vid_civetweb PRIVATE -w)
+if(WIN32)
+  target_link_libraries(vid_civetweb PUBLIC ws2_32)
+endif()
+
+add_library(vidalizer_server STATIC
+  src/server/api.cpp
+  src/server/json.cpp
+  src/server/probes.cpp
+)
+target_include_directories(vidalizer_server PUBLIC src)
+target_link_libraries(vidalizer_server PUBLIC vidalizer_app vidalizer_core nlohmann_json::nlohmann_json vid_civetweb)
+vid_warnings(vidalizer_server)
+
+add_executable(vidalizer-server src/server/main.cpp)
+vid_warnings(vidalizer-server)
+vid_static_runtime(vidalizer-server)
+target_link_libraries(vidalizer-server PRIVATE vidalizer_server)
+target_compile_definitions(vidalizer-server PRIVATE VIDALIZER_WEB_DIR="${CMAKE_SOURCE_DIR}/web")
+
+# ---------------------------------------------------------------------------
 # Unit tests
 # ---------------------------------------------------------------------------
 option(VIDALIZER_BUILD_TESTS "Build unit tests" ON)
@@ -256,6 +302,7 @@ if(VIDALIZER_BUILD_TESTS)
     tests/test_pes.cpp
     tests/test_priority2.cpp
     tests/test_priority3.cpp
+    tests/test_server.cpp
     tests/test_session.cpp
     tests/test_si.cpp
     tests/test_srt.cpp
@@ -269,7 +316,7 @@ if(VIDALIZER_BUILD_TESTS)
   # Tests use designated initializers that intentionally omit fields.
   target_compile_options(vidalizer_tests PRIVATE -Wno-missing-field-initializers)
   vid_static_runtime(vidalizer_tests)
-  target_link_libraries(vidalizer_tests PRIVATE vidalizer_core vidalizer_app vidalizer_video vid_srt doctest::doctest)
+  target_link_libraries(vidalizer_tests PRIVATE vidalizer_core vidalizer_app vidalizer_video vidalizer_server vid_srt doctest::doctest)
   target_compile_definitions(vidalizer_tests PRIVATE VIDALIZER_TEST_DATA="${CMAKE_SOURCE_DIR}/tests/data")
   add_test(NAME vidalizer_tests COMMAND vidalizer_tests)
 endif()

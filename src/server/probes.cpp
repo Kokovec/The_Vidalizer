@@ -1,0 +1,435 @@
+#include "server/probes.h"
+
+#include "app/logging.h"
+#include "core/log.h"
+#include "core/srt_input.h"
+#include "core/udp_input.h"
+
+#include <algorithm>
+#include <charconv>
+
+namespace vid::server {
+
+namespace {
+
+std::optional<std::uint64_t> parseId(std::string_view id)
+{
+    std::uint64_t v = 0;
+    const auto [end, ec] = std::from_chars(id.data(), id.data() + id.size(), v);
+    if (ec != std::errc() || end != id.data() + id.size()) return std::nullopt;
+    return v;
+}
+
+std::optional<core::Priority3Mode> priority3FromName(std::string_view s)
+{
+    if (s == "auto") return core::Priority3Mode::Auto;
+    if (s == "on") return core::Priority3Mode::On;
+    if (s == "off") return core::Priority3Mode::Off;
+    return std::nullopt;
+}
+
+bool isUrl(std::string_view s, std::string_view scheme) { return s.starts_with(scheme); }
+
+} // namespace
+
+std::string cleanSource(std::string_view s)
+{
+    auto blank = [](char c) { return c == ' ' || c == '\t' || c == '\r' || c == '\n'; };
+    while (!s.empty() && blank(s.front())) s.remove_prefix(1);
+    while (!s.empty() && blank(s.back())) s.remove_suffix(1);
+    if (s.size() >= 2 && (s.front() == '"' || s.front() == '\'') && s.back() == s.front()) {
+        s.remove_prefix(1);
+        s.remove_suffix(1);
+    }
+    return std::string(s);
+}
+
+std::filesystem::path defaultCaptureRoot() { return logging::defaultLogDir().parent_path() / "captures"; }
+
+Json toJson(const ProbeConfig& c)
+{
+    return {{"name", c.name},
+            {"source", c.source},
+            {"realtime", c.realtime},
+            {"priority3", core::priority3ModeName(c.priority3)},
+            {"capture", c.capture},
+            {"captureDir", c.captureDir},
+            {"autostart", c.autostart}};
+}
+
+std::optional<ProbeConfig> probeConfigFromJson(const Json& j, std::string* error)
+{
+    auto fail = [&](std::string why) -> std::optional<ProbeConfig> {
+        if (error) *error = std::move(why);
+        return std::nullopt;
+    };
+    if (!j.is_object()) return fail("expected a JSON object");
+    ProbeConfig c;
+    try {
+        if (!j.contains("source") || !j["source"].is_string() || j["source"].get<std::string>().empty())
+            return fail("\"source\" (a file path or a udp://, rtp:// or srt:// URL) is required");
+        c.source = j["source"].get<std::string>();
+        c.name = j.value("name", std::string());
+        c.realtime = j.value("realtime", false);
+        c.capture = j.value("capture", false);
+        c.captureDir = j.value("captureDir", std::string());
+        c.autostart = j.value("autostart", true);
+        if (j.contains("priority3")) {
+            const auto p3 = priority3FromName(j["priority3"].get<std::string>());
+            if (!p3) return fail("\"priority3\" must be \"auto\", \"on\" or \"off\"");
+            c.priority3 = *p3;
+        }
+    } catch (const Json::exception& e) {
+        return fail(std::string("bad field type: ") + e.what());
+    }
+    c.source = cleanSource(c.source);
+    c.captureDir = cleanSource(c.captureDir);
+    if (c.source.empty()) return fail("\"source\" is empty");
+    // Check URLs now, so a typo is a 400 rather than a probe that never starts.
+    std::string why;
+    if (isUrl(c.source, "udp://") || isUrl(c.source, "rtp://")) {
+        if (!core::parseUdpUrl(c.source, &why)) return fail(why);
+    } else if (isUrl(c.source, "srt://")) {
+        if (!core::parseSrtUrl(c.source, &why)) return fail(why);
+    }
+    return c;
+}
+
+std::optional<EventKind> eventKindFromName(std::string_view name)
+{
+    if (name == "alarms") return EventKind::Alarms;
+    if (name == "errors") return EventKind::Errors;
+    if (name == "bitrates") return EventKind::Bitrates;
+    if (name == "clips") return EventKind::Clips;
+    return std::nullopt;
+}
+
+// ---------------------------------------------------------------------------
+
+void ProbeManager::Buffer::push(Json j, std::size_t max)
+{
+    items.emplace_back(nextSeq++, std::move(j));
+    while (items.size() > max) items.pop_front();
+}
+
+void ProbeManager::Buffer::clear() { items.clear(); } // seq keeps counting: "since" stays valid
+
+ProbeManager::Buffer& ProbeManager::Probe::buffer(EventKind k)
+{
+    switch (k) {
+    case EventKind::Alarms: return alarms;
+    case EventKind::Errors: return errors;
+    case EventKind::Bitrates: return bitrates;
+    case EventKind::Clips: break;
+    }
+    return clips;
+}
+
+const ProbeManager::Buffer& ProbeManager::Probe::buffer(EventKind k) const
+{
+    return const_cast<Probe*>(this)->buffer(k);
+}
+
+ProbeManager::ProbeManager() = default;
+
+ProbeManager::~ProbeManager()
+{
+    stopPump();
+    std::map<std::uint64_t, std::shared_ptr<Probe>> probes;
+    {
+        std::lock_guard lock(mutex_);
+        probes.swap(probes_);
+    }
+    for (auto& [id, p] : probes) p->session.stop();
+}
+
+std::shared_ptr<ProbeManager::Probe> ProbeManager::find(const std::string& id) const
+{
+    const auto n = parseId(id);
+    if (!n) return nullptr;
+    std::lock_guard lock(mutex_);
+    const auto it = probes_.find(*n);
+    return it == probes_.end() ? nullptr : it->second;
+}
+
+std::optional<std::string> ProbeManager::add(ProbeConfig config, std::string* error)
+{
+    config.source = cleanSource(config.source);
+    if (config.source.empty()) {
+        if (error) *error = "no source";
+        return std::nullopt;
+    }
+    auto p = std::make_shared<Probe>();
+    {
+        std::lock_guard lock(mutex_);
+        p->id = std::to_string(nextId_++);
+        if (config.name.empty()) config.name = "Probe " + p->id;
+        p->config = std::move(config);
+        probes_.emplace(std::stoull(p->id), p);
+    }
+    core::coreLog()->info("Probe {} \"{}\" added: {}", p->id, p->config.name, p->config.source);
+    if (p->config.autostart) {
+        std::string why;
+        if (!startProbe(*p, &why)) core::coreLog()->warn("Probe {} didn't start: {}", p->id, why);
+    }
+    return p->id;
+}
+
+bool ProbeManager::remove(const std::string& id)
+{
+    const auto n = parseId(id);
+    std::shared_ptr<Probe> p;
+    {
+        std::lock_guard lock(mutex_);
+        if (!n || !probes_.contains(*n)) return false;
+        p = probes_.at(*n);
+        probes_.erase(*n);
+    }
+    p->session.stop();
+    core::coreLog()->info("Probe {} \"{}\" removed", p->id, p->config.name);
+    return true;
+}
+
+bool ProbeManager::start(const std::string& id, std::string* error)
+{
+    const auto p = find(id);
+    if (!p) {
+        if (error) *error = "no such probe";
+        return false;
+    }
+    return startProbe(*p, error);
+}
+
+bool ProbeManager::stop(const std::string& id)
+{
+    const auto p = find(id);
+    if (!p) return false;
+    p->session.stop();
+    return true;
+}
+
+bool ProbeManager::startProbe(Probe& p, std::string* error)
+{
+    const ProbeConfig& c = p.config;
+    core::AnalyzerOptions options;
+    options.priority3 = c.priority3;
+
+    if (c.capture) {
+        core::CaptureOptions capture;
+        capture.directory = c.captureDir.empty() ? defaultCaptureRoot() / pathFromUtf8(c.name) : pathFromUtf8(c.captureDir);
+        p.session.setCapture(capture);
+    } else {
+        p.session.setCapture(std::nullopt);
+    }
+
+    // A new run: the old events go (their seq numbers stay used, so "since" from
+    // before the restart returns only the new run's events). Under the probe's lock,
+    // which the pump also drains under, so nothing of the old run lands in the new one.
+    {
+        std::lock_guard lock(p.mutex);
+        p.session.stop();
+        ++p.run;
+        p.startError.clear();
+        p.alarms.clear();
+        p.errors.clear();
+        p.bitrates.clear();
+        p.clips.clear();
+        std::vector<core::AlarmEvent> a; // what the stopped run left queued
+        std::vector<core::ErrorEvent> e;
+        std::vector<app::BitrateSample> b;
+        std::vector<core::CaptureClip> k;
+        p.session.drainAlarms(a);
+        p.session.drainErrors(e);
+        p.session.drainBitrateSamples(b);
+        p.session.drainClips(k);
+    }
+
+    std::string why;
+    bool ok = false;
+    if (isUrl(c.source, "udp://") || isUrl(c.source, "rtp://")) {
+        if (const auto ep = core::parseUdpUrl(c.source, &why)) ok = p.session.startUdp(*ep, options, &why);
+    } else if (isUrl(c.source, "srt://")) {
+        if (const auto ep = core::parseSrtUrl(c.source, &why)) ok = p.session.startSrt(*ep, options, &why);
+    } else {
+        core::FileRunOptions run;
+        run.realtime = c.realtime;
+        ok = p.session.startFile(pathFromUtf8(c.source), run, options, &why);
+    }
+    if (!ok) {
+        std::lock_guard lock(p.mutex);
+        p.startError = why;
+        if (error) *error = why;
+    } else {
+        core::coreLog()->info("Probe {} \"{}\" started (run {})", p.id, c.name, p.run);
+    }
+    return ok;
+}
+
+Json ProbeManager::summaryOf(const Probe& p)
+{
+    const app::Snapshot s = p.session.snapshot();
+    int worst = 0; // highest-priority active alarm: 1 is worst; 0 = none
+    for (const auto& a : s.activeAlarms) {
+        const int pr = core::info(a.indicator).priority;
+        if (worst == 0 || pr < worst) worst = pr;
+    }
+    Json counts = Json::array({0, 0, 0, 0}); // errors per priority 1, 2, 3, PES
+    for (std::size_t i = 0; i < core::kIndicatorCount; ++i)
+        counts[core::kIndicatorInfo[i].priority - 1] = counts[core::kIndicatorInfo[i].priority - 1].get<std::uint64_t>() + s.indicators[i].count;
+
+    std::lock_guard lock(p.mutex);
+    return {{"id", p.id},
+            {"config", toJson(p.config)},
+            {"run", p.run},
+            {"state", app::stateName(s.state)},
+            {"startError", p.startError},
+            {"inSync", s.inSync},
+            {"bitrate", s.bitrate},
+            {"elapsed", seconds(s.elapsed)},
+            {"totalPackets", s.totalPackets},
+            {"activeAlarms", s.activeAlarms.size()},
+            {"worstActivePriority", worst},
+            {"errorsByPriority", std::move(counts)},
+            {"siStandard", core::siStandardName(s.siStandard)}};
+}
+
+Json ProbeManager::list() const
+{
+    std::vector<std::shared_ptr<Probe>> probes;
+    {
+        std::lock_guard lock(mutex_);
+        for (const auto& [id, p] : probes_) probes.push_back(p);
+    }
+    Json out = Json::array();
+    for (const auto& p : probes) out.push_back(summaryOf(*p));
+    return out;
+}
+
+std::optional<Json> ProbeManager::summary(const std::string& id) const
+{
+    const auto p = find(id);
+    if (!p) return std::nullopt;
+    return summaryOf(*p);
+}
+
+std::optional<Json> ProbeManager::snapshot(const std::string& id) const
+{
+    const auto p = find(id);
+    if (!p) return std::nullopt;
+    Json j = toJson(p->session.snapshot());
+    std::lock_guard lock(p->mutex);
+    j["id"] = p->id;
+    j["run"] = p->run;
+    return j;
+}
+
+std::optional<Json> ProbeManager::events(const std::string& id, EventKind kind, std::uint64_t since, std::size_t limit) const
+{
+    const auto p = find(id);
+    if (!p) return std::nullopt;
+    std::lock_guard lock(p->mutex);
+    const Buffer& b = p->buffer(kind);
+    Json items = Json::array();
+    std::uint64_t next = since;
+    // Items are in seq order: skip to the first one after `since`.
+    auto it = std::upper_bound(b.items.begin(), b.items.end(), since,
+                               [](std::uint64_t s, const auto& item) { return s < item.first; });
+    for (; it != b.items.end() && items.size() < limit; ++it) {
+        Json j = it->second;
+        j["seq"] = it->first;
+        items.push_back(std::move(j));
+        next = it->first;
+    }
+    return Json{{"run", p->run}, {"events", std::move(items)}, {"next", next}};
+}
+
+std::vector<std::string> ProbeManager::ids() const
+{
+    std::lock_guard lock(mutex_);
+    std::vector<std::string> out;
+    for (const auto& [id, p] : probes_) out.push_back(p->id);
+    return out;
+}
+
+ProbeManager::PumpResult ProbeManager::pump()
+{
+    std::vector<std::shared_ptr<Probe>> probes;
+    PumpResult result;
+    {
+        std::lock_guard lock(mutex_);
+        for (const auto& [id, p] : probes_) probes.push_back(p);
+        result.tick = ++tick_;
+    }
+    for (const auto& p : probes) {
+        std::vector<core::AlarmEvent> alarms;
+        std::vector<core::ErrorEvent> errors;
+        std::vector<app::BitrateSample> samples;
+        std::vector<core::CaptureClip> clips;
+        std::lock_guard lock(p->mutex);
+        // Errors before alarms, as the GUI does: a clear then always follows its errors.
+        p->session.drainErrors(errors);
+        p->session.drainAlarms(alarms);
+        p->session.drainBitrateSamples(samples);
+        p->session.drainClips(clips);
+        if (alarms.empty() && errors.empty() && samples.empty() && clips.empty()) continue;
+
+        Json pushed = Json::object();
+        auto add = [&](const char* name, Buffer& buffer, std::size_t max, const auto& items) {
+            if (items.empty()) return;
+            Json arr = Json::array();
+            for (const auto& item : items) {
+                Json j = toJson(item);
+                buffer.push(j, max);
+                j["seq"] = buffer.nextSeq - 1;
+                arr.push_back(std::move(j));
+            }
+            pushed[name] = std::move(arr);
+        };
+        add("errors", p->errors, kMaxErrors, errors);
+        add("alarms", p->alarms, kMaxAlarms, alarms);
+        add("bitrates", p->bitrates, kMaxBitrates, samples);
+        add("clips", p->clips, kMaxClips, clips);
+        pushed["run"] = p->run;
+        result.events.emplace(p->id, std::move(pushed));
+    }
+    PumpListener listener;
+    {
+        std::lock_guard lock(mutex_);
+        listener = listener_;
+    }
+    if (listener) listener(result);
+    return result;
+}
+
+void ProbeManager::setPumpListener(PumpListener listener)
+{
+    std::lock_guard lock(mutex_);
+    listener_ = std::move(listener);
+}
+
+void ProbeManager::startPump(std::chrono::milliseconds interval)
+{
+    stopPump();
+    pumpStop_ = false;
+    pumpThread_ = std::thread([this, interval] {
+        std::unique_lock lock(pumpMutex_);
+        while (!pumpStop_) {
+            lock.unlock();
+            pump();
+            lock.lock();
+            pumpCv_.wait_for(lock, interval, [this] { return pumpStop_; });
+        }
+    });
+}
+
+void ProbeManager::stopPump()
+{
+    {
+        std::lock_guard lock(pumpMutex_);
+        pumpStop_ = true;
+    }
+    pumpCv_.notify_all();
+    if (pumpThread_.joinable()) pumpThread_.join();
+}
+
+} // namespace vid::server

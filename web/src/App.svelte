@@ -1,0 +1,235 @@
+<script lang="ts">
+  import { onMount } from 'svelte';
+  import { store } from './lib/state.svelte.ts';
+  import { formatCount } from './lib/format.ts';
+  import ProbeList from './components/ProbeList.svelte';
+  import Overview from './components/Overview.svelte';
+  import Tr101290 from './components/Tr101290.svelte';
+  import Alarms from './components/Alarms.svelte';
+  import Pids from './components/Pids.svelte';
+  import Bitrate from './components/Bitrate.svelte';
+  import Captures from './components/Captures.svelte';
+
+  type Tab = 'alarms' | 'pids' | 'bitrate' | 'captures';
+  const tabs: { id: Tab; label: string }[] = [
+    { id: 'alarms', label: 'Alarms' },
+    { id: 'pids', label: 'PIDs' },
+    { id: 'bitrate', label: 'Bitrate' },
+    { id: 'captures', label: 'Captures' },
+  ];
+
+  // The bottom panel's tab is remembered per browser (a convenience: works without storage too).
+  function savedTab(): Tab {
+    const fromUrl = new URLSearchParams(location.search).get('tab'); // ?tab=pids: for links
+    if (tabs.some((x) => x.id === fromUrl)) return fromUrl as Tab;
+    try {
+      const t = localStorage.getItem('vidalizer.tab');
+      if (tabs.some((x) => x.id === t)) return t as Tab;
+    } catch {
+      /* no storage */
+    }
+    return 'alarms';
+  }
+  let tab = $state<Tab>(savedTab());
+  $effect(() => {
+    try {
+      localStorage.setItem('vidalizer.tab', tab);
+    } catch {
+      /* no storage */
+    }
+  });
+
+  onMount(() => store.connect());
+</script>
+
+<div class="layout">
+  <header>
+    <span class="title">The Vidalizer</span>
+    <span class="dim">{store.version ? `server ${store.version}` : ''}</span>
+    <span class="conn {store.connected ? 'green' : 'red'}">
+      {store.connected ? 'connected' : 'reconnecting…'}
+    </span>
+  </header>
+
+  <aside>
+    <ProbeList />
+  </aside>
+
+  <main>
+    {#if store.selectedId && store.snapshot}
+      <div class="grid">
+        <div class="overview"><Overview snapshot={store.snapshot} /></div>
+        <div class="tr"><Tr101290 snapshot={store.snapshot} /></div>
+        <section class="panel bottom">
+          <nav>
+            {#each tabs as t (t.id)}
+              <button class:on={tab === t.id} onclick={() => (tab = t.id)}>
+                {t.label}
+                {#if t.id === 'alarms' && store.snapshot.activeAlarms.length}
+                  <span class="badge">{store.snapshot.activeAlarms.length}</span>
+                {:else if t.id === 'pids'}
+                  <span class="count">{store.snapshot.pids.length}</span>
+                {:else if t.id === 'captures' && store.clips.length}
+                  <span class="count">{formatCount(store.clips.length)}</span>
+                {/if}
+              </button>
+            {/each}
+          </nav>
+          <div class="panel-body tab-body">
+            {#if tab === 'alarms'}
+              <Alarms snapshot={store.snapshot} />
+            {:else if tab === 'pids'}
+              <Pids snapshot={store.snapshot} />
+            {:else if tab === 'bitrate'}
+              <Bitrate snapshot={store.snapshot} />
+            {:else}
+              <Captures snapshot={store.snapshot} />
+            {/if}
+          </div>
+        </section>
+      </div>
+    {:else if store.selectedId}
+      <p class="empty dim">Loading…</p>
+    {:else}
+      <p class="empty dim">Select a probe, or add one.</p>
+    {/if}
+  </main>
+</div>
+
+<style>
+  .layout {
+    display: grid;
+    grid-template-columns: minmax(260px, 320px) 1fr;
+    grid-template-rows: auto 1fr;
+    height: 100%;
+  }
+
+  header {
+    grid-column: 1 / -1;
+    display: flex;
+    align-items: baseline;
+    gap: 12px;
+    padding: 6px 12px;
+    border-bottom: 1px solid var(--border);
+    background: var(--panel);
+  }
+
+  .title {
+    font-weight: 600;
+    font-size: 15px;
+  }
+
+  .conn {
+    margin-left: auto;
+  }
+
+  aside {
+    border-right: 1px solid var(--border);
+    min-height: 0;
+    overflow: auto;
+  }
+
+  main {
+    min-height: 0;
+    min-width: 0;
+    padding: 8px;
+    overflow: hidden;
+  }
+
+  .grid {
+    display: grid;
+    grid-template-columns: minmax(320px, 1fr) minmax(420px, 1.3fr);
+    grid-template-rows: minmax(0, 1fr) minmax(0, 1fr);
+    gap: 8px;
+    height: 100%;
+  }
+
+  .grid > div {
+    min-height: 0;
+    min-width: 0;
+    display: flex;
+  }
+
+  .grid > div > :global(.panel) {
+    flex: 1;
+  }
+
+  .bottom {
+    grid-column: 1 / -1;
+  }
+
+  nav {
+    display: flex;
+    gap: 2px;
+    padding: 4px 6px 0;
+    background: var(--panel-head);
+    border-bottom: 1px solid var(--border);
+    border-radius: 4px 4px 0 0;
+  }
+
+  nav button {
+    border: 1px solid transparent;
+    border-bottom: none;
+    border-radius: 3px 3px 0 0;
+    background: none;
+    padding: 4px 12px;
+    color: var(--dim);
+  }
+
+  nav button.on {
+    background: var(--panel);
+    border-color: var(--border);
+    color: var(--fg);
+    margin-bottom: -1px;
+  }
+
+  .badge {
+    background: var(--red);
+    color: #fff;
+    border-radius: 8px;
+    padding: 0 6px;
+    font-size: 11px;
+    margin-left: 4px;
+  }
+
+  .count {
+    color: var(--dim);
+    font-size: 11px;
+    margin-left: 4px;
+  }
+
+  .tab-body {
+    flex: 1;
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+  }
+
+  .empty {
+    padding: 24px;
+  }
+
+  @media (max-width: 900px) {
+    .layout {
+      grid-template-columns: 1fr;
+      grid-template-rows: auto auto 1fr;
+    }
+    aside {
+      border-right: none;
+      border-bottom: 1px solid var(--border);
+      max-height: 40vh;
+    }
+    .grid {
+      grid-template-columns: 1fr;
+      grid-template-rows: auto;
+      height: auto;
+    }
+    .grid > div,
+    .bottom {
+      min-height: 420px;
+    }
+    main {
+      overflow: auto;
+    }
+  }
+</style>
