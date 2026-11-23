@@ -306,6 +306,45 @@ TEST_CASE("server: the web form's URLs parse to what was entered")
     CHECK(listener->host.empty());
 }
 
+TEST_CASE("server: plain-text reports")
+{
+    server::ProbeManager probes;
+    server::ProbeConfig c;
+    c.source = kClip; // twelve 2.3a errors (a PCR every 100 ms)
+    c.name = "Clip / test";
+    const auto id = probes.add(c);
+    REQUIRE(id);
+    REQUIRE(waitFor([&] {
+        probes.pump();
+        return probes.summary(*id)->at("state") == "Finished";
+    }));
+    probes.pump();
+
+    std::string name;
+    const auto stream = probes.report(*id, "stream", &name);
+    REQUIRE(stream);
+    CHECK(name.starts_with("vidalizer_Clip___test_stream_")); // file-safe
+    CHECK(name.ends_with(".txt"));
+    CHECK(stream->find("The Vidalizer - Stream information") != std::string::npos);
+    CHECK(stream->find("Programs (1)") != std::string::npos);
+    CHECK(stream->find("H.264/AVC") != std::string::npos);
+    CHECK(stream->find("PIDs (") != std::string::npos);
+
+    const auto tr = probes.report(*id, "tr101290");
+    REQUIRE(tr);
+    CHECK(tr->find("2.3a  PCR_repetition_error") != std::string::npos);
+    CHECK(tr->find("Priority 2    : 12 errors") != std::string::npos);
+    CHECK(tr->find("not checked") != std::string::npos); // ffmpeg's SDT alone isn't DVB
+
+    const auto alarms = probes.report(*id, "alarms");
+    REQUIRE(alarms);
+    CHECK(alarms->find("Errors by indicator and PID (12 errors)") != std::string::npos);
+    CHECK(alarms->find("RAISE") != std::string::npos);
+
+    CHECK_FALSE(probes.report(*id, "nonsense"));
+    CHECK_FALSE(probes.report("99", "stream"));
+}
+
 TEST_CASE("server: an SRT passphrase never leaves the server")
 {
     const std::string url = "srt://10.0.0.1:9000?mode=caller&passphrase=secret-phrase-1&streamid=live";

@@ -15,6 +15,7 @@
 //   GET    /api/probes/{id}/video.mjpg?pid=N&width=960&quality=5&fps=10   MJPEG (multipart) for an <img>;
 //          decodes only while open. pid omitted: the first video stream.
 //   GET    /api/probes/{id}/video.jpg       the newest picture
+//   GET    /api/probes/{id}/report/{stream|tr101290|alarms}.txt   plain-text report, as a download (?inline=1: shown)
 // WebSocket /ws: send {"subscribe": ["1", "2"]} or {"subscribe": "*"}. The server sends
 //   {"type": "hello", ...} on connect, {"type": "probes", "probes": [...]} every second,
 //   and for subscribed probes {"type": "snapshot", "probe", "data"} 5 times a second and

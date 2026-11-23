@@ -1,6 +1,7 @@
 #include "server/probes.h"
 
 #include "app/logging.h"
+#include "server/report.h"
 #include "core/log.h"
 #include "core/srt_input.h"
 #include "core/udp_input.h"
@@ -769,6 +770,25 @@ std::optional<Json> ProbeManager::events(const std::string& id, EventKind kind, 
         next = it->first;
     }
     return Json{{"run", p->run}, {"events", std::move(items)}, {"next", next}};
+}
+
+std::optional<std::string> ProbeManager::report(const std::string& id, std::string_view kindName, std::string* fileName) const
+{
+    const auto kind = reportKindFromName(kindName);
+    if (!kind) return std::nullopt;
+    ReportInput in;
+    const auto summary = this->summary(id);
+    const auto snap = snapshot(id);
+    if (!summary || !snap) return std::nullopt;
+    in.summary = *summary;
+    in.snapshot = *snap;
+    in.indicators = indicatorTable();
+    if (*kind == ReportKind::Alarms) {
+        in.alarms = events(id, EventKind::Alarms, 0, kMaxAlarms)->at("events");
+        in.errors = events(id, EventKind::Errors, 0, kMaxErrors)->at("events");
+    }
+    if (fileName) *fileName = reportFileName(*kind, in.summary["config"].value("name", std::string()), in.exportedAt);
+    return makeReport(*kind, in);
 }
 
 std::vector<std::string> ProbeManager::ids() const

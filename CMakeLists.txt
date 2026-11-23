@@ -270,6 +270,7 @@ add_library(vidalizer_server STATIC
   src/server/api.cpp
   src/server/json.cpp
   src/server/probes.cpp
+  src/server/report.cpp
 )
 target_include_directories(vidalizer_server PUBLIC src)
 target_link_libraries(vidalizer_server PUBLIC vidalizer_app vidalizer_core vidalizer_video nlohmann_json::nlohmann_json vid_civetweb)

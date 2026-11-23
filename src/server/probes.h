@@ -89,6 +89,8 @@ public:
     // Buffered events with seq > since, at most `limit`: {"run", "events": [...], "next"}.
     std::optional<Json> events(const std::string& id, EventKind kind, std::uint64_t since, std::size_t limit) const;
     std::vector<std::string> ids() const;
+    // A plain-text report of the probe as it is now (server/report.h), and a file name for it.
+    std::optional<std::string> report(const std::string& id, std::string_view kind, std::string* fileName = nullptr) const;
 
     // ---- Video: a probe's pictures as JPEG, decoded only while someone watches ----
     struct VideoOptions {

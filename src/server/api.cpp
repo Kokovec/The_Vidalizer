@@ -299,6 +299,28 @@ struct ApiServer::Impl {
                 }
             }
         }
+        if (parts.size() == 5 && parts[3] == "report" && method == "GET") { // report/stream.txt etc.
+            std::string_view file = parts[4];
+            if (!file.ends_with(".txt")) {
+                sendError(conn, 404, "reports are .txt: stream.txt, tr101290.txt, alarms.txt");
+                return 404;
+            }
+            file.remove_suffix(4);
+            std::string name;
+            const auto text = probes.report(id, file, &name);
+            if (!text) {
+                sendError(conn, 404, probes.summary(id) ? "no such report: stream, tr101290 or alarms" : "no such probe");
+                return 404;
+            }
+            mg_printf(conn,
+                      "HTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: %llu\r\n"
+                      "Content-Disposition: %s; filename=\"%s\"\r\nCache-Control: no-store\r\n"
+                      "Access-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n",
+                      static_cast<unsigned long long>(text->size()), queryNumber(ri, "inline", 0) ? "inline" : "attachment",
+                      name.c_str());
+            mg_write(conn, text->data(), text->size());
+            return 200;
+        }
         sendError(conn, 404, "no such API endpoint");
         return 404;
     }

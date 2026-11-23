@@ -45,6 +45,34 @@
 
   onMount(() => store.connect());
 
+  // Reports are fetched, then saved: a failed plain link only says "couldn't download",
+  // where this shows the server's reason (an older server without reports, a removed probe).
+  let exportError = $state('');
+  async function exportReport(e: MouseEvent, url: string) {
+    e.preventDefault();
+    exportError = '';
+    try {
+      const r = await fetch(url);
+      if (!r.ok) {
+        let why = `${r.status} ${r.statusText}`;
+        try {
+          why = (await r.json()).error ?? why;
+        } catch {
+          /* not JSON */
+        }
+        throw new Error(r.status === 404 && why.includes('endpoint') ? 'this server has no reports: restart it with the current build' : why);
+      }
+      const name = /filename="([^"]+)"/.exec(r.headers.get('Content-Disposition') ?? '')?.[1] ?? url.split('/').pop()!;
+      const link = document.createElement('a');
+      link.href = URL.createObjectURL(await r.blob());
+      link.download = name;
+      link.click();
+      setTimeout(() => URL.revokeObjectURL(link.href), 10_000);
+    } catch (err) {
+      exportError = `Export failed: ${(err as Error).message}`;
+    }
+  }
+
   // A panel that throws shows this instead of taking the whole page down (a duplicate
   // key in one list once left the app stuck at "Loading").
   function report(error: unknown) {
@@ -74,6 +102,14 @@
 
   <main>
     {#if store.selectedId && store.snapshot}
+      {@const base = `/api/probes/${encodeURIComponent(store.selectedId)}/report`}
+      <div class="toolbar">
+        <span class="dim">Export report (text, as it stands now):</span>
+        <a href="{base}/stream.txt" onclick={(e) => exportReport(e, `${base}/stream.txt`)}>Stream info</a>
+        <a href="{base}/tr101290.txt" onclick={(e) => exportReport(e, `${base}/tr101290.txt`)}>TR 101 290</a>
+        <a href="{base}/alarms.txt" onclick={(e) => exportReport(e, `${base}/alarms.txt`)}>Alarms</a>
+        {#if exportError}<span class="red">{exportError}</span>{/if}
+      </div>
       <div class="grid">
         <div class="overview">
           <svelte:boundary onerror={report}><Overview snapshot={store.snapshot} />{#snippet failed(e, reset)}{@render broken(e, reset)}{/snippet}</svelte:boundary>
@@ -162,6 +198,26 @@
     min-width: 0;
     padding: 8px;
     overflow: hidden;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+
+  .toolbar {
+    display: flex;
+    gap: 14px;
+    align-items: baseline;
+    flex-wrap: wrap;
+    font-size: 12px;
+  }
+
+  .toolbar a {
+    color: var(--accent);
+    text-decoration: none;
+  }
+
+  .toolbar a:hover {
+    text-decoration: underline;
   }
 
   .grid {
@@ -169,7 +225,8 @@
     grid-template-columns: minmax(320px, 1fr) minmax(420px, 1.3fr);
     grid-template-rows: minmax(0, 1fr) minmax(0, 1fr);
     gap: 8px;
-    height: 100%;
+    flex: 1;
+    min-height: 0;
   }
 
   .grid > div {
