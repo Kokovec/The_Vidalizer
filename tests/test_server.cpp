@@ -277,6 +277,52 @@ TEST_CASE("server: a restart can change settings (not the source)")
     CHECK((*s)["startedAt"].get<std::int64_t>() > 0);
 }
 
+TEST_CASE("server: the web form's URLs parse to what was entered")
+{
+    // Built by web/src/lib/sources.ts (its tests check the same strings).
+    const auto udp = core::parseUdpUrl("udp://10.0.0.9@232.1.1.1:5000?iface=192.168.1.20&encap=rtp");
+    REQUIRE(udp);
+    CHECK(udp->source == "10.0.0.9");
+    CHECK(udp->address == "232.1.1.1");
+    CHECK(udp->port == 5000);
+    CHECK(udp->interfaceAddress == "192.168.1.20");
+    CHECK(udp->encapsulation == core::Encapsulation::Rtp);
+    const auto any = core::parseUdpUrl("udp://:1234");
+    REQUIRE(any);
+    CHECK(any->address.empty());
+
+    const auto srt = core::parseSrtUrl(
+        "srt://10.0.0.1:9000?mode=caller&streamid=%23!%3A%3Ar%3Dlive%2Ffeed%2Cm%3Drequest"
+        "&passphrase=pa%26ss%20word%3D1&pbkeylen=32&latency=400");
+    REQUIRE(srt);
+    CHECK(srt->mode == core::SrtMode::Caller);
+    CHECK(srt->streamId == "#!::r=live/feed,m=request");
+    CHECK(srt->passphrase == "pa&ss word=1");
+    CHECK(srt->keyLength == 32);
+    CHECK(srt->latencyMs == 400);
+    const auto listener = core::parseSrtUrl("srt://:9000?mode=listener");
+    REQUIRE(listener);
+    CHECK(listener->mode == core::SrtMode::Listener);
+    CHECK(listener->host.empty());
+}
+
+TEST_CASE("server: an SRT passphrase never leaves the server")
+{
+    const std::string url = "srt://10.0.0.1:9000?mode=caller&passphrase=secret-phrase-1&streamid=live";
+    CHECK(server::displaySource(url).find("secret-phrase-1") == std::string::npos);
+    CHECK(server::displaySource(url).find("*****") != std::string::npos);
+    CHECK(server::displaySource("udp://239.1.1.1:1234") == "udp://239.1.1.1:1234");
+
+    server::ProbeManager probes;
+    server::ProbeConfig c;
+    c.source = url;
+    c.autostart = false;
+    const auto id = probes.add(c);
+    REQUIRE(id);
+    CHECK(probes.list().dump().find("secret-phrase-1") == std::string::npos);
+    CHECK(probes.summary(*id)->dump().find("secret-phrase-1") == std::string::npos);
+}
+
 TEST_CASE("server: a probe that can't start keeps its error")
 {
     server::ProbeManager probes;

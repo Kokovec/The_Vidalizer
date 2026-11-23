@@ -161,6 +161,12 @@ struct ApiServer::Impl {
                                 "Access-Control-Allow-Headers: Content-Type\r\nContent-Length: 0\r\n\r\n");
                 return 204;
             }
+            if (parts.size() == 2 && parts[1] == "interfaces") { // for the add form's interface choices
+                Json list = Json::array();
+                for (const auto& i : core::listIpv4Interfaces()) list.push_back({{"name", i.name}, {"address", i.address}});
+                sendJson(conn, 200, list);
+                return 200;
+            }
             if (parts.size() == 2 && parts[1] == "info") {
                 sendJson(conn, 200, {{"version", VIDALIZER_VERSION}, {"indicators", indicatorTable()}});
                 return 200;

@@ -2,13 +2,9 @@
   import { store } from '../lib/state.svelte.ts';
   import { formatBitrate } from '../lib/format.ts';
   import type { ProbeSummary } from '../lib/types.ts';
+  import AddProbe from './AddProbe.svelte';
 
-  let source = $state('');
-  let name = $state('');
-  let realtime = $state(false);
-  let capture = $state(false);
-  let error = $state('');
-  let busy = $state(false);
+  let error = $state(''); // from Start/Stop/Remove
 
   // Settings for the next start, by probe id (default: as configured): real time
   // (files only) and capture.
@@ -46,23 +42,6 @@
     if (p.worstActivePriority > 1) return 'amber';
     if (p.state !== 'Running' && p.state !== 'Finished') return 'grey';
     return 'green';
-  }
-
-  async function add(e: SubmitEvent) {
-    e.preventDefault();
-    error = '';
-    busy = true;
-    try {
-      // Pasted paths often come quoted (Windows "Copy as path"); the server strips them too.
-      const clean = source.trim().replace(/^(["'])(.*)\1$/, '$2');
-      await store.addProbe({ source: clean, name: name.trim(), realtime, capture });
-      source = '';
-      name = '';
-    } catch (err) {
-      error = (err as Error).message;
-    } finally {
-      busy = false;
-    }
   }
 
   async function act(fn: () => Promise<unknown>) {
@@ -155,24 +134,15 @@
     </div>
   {/each}
 
-  <form onsubmit={add}>
-    <h3>Add a probe</h3>
-    <input bind:value={source} placeholder="file path, udp://, rtp:// or srt:// URL, or address:port (UDP)" required />
-    <input bind:value={name} placeholder="name (optional)" />
-    <div class="opts">
-      <label title="Files: read at the stream's own rate (network inputs always are)">
-        <input type="checkbox" bind:checked={realtime} /> real time
-      </label>
-      <label title="Write TS clips around Priority 1 and 2 alarms">
-        <input type="checkbox" bind:checked={capture} /> capture clips
-      </label>
-      <button disabled={busy || !source.trim()}>Add</button>
-    </div>
-    {#if error}<div class="red small">{error}</div>{/if}
-  </form>
+  {#if error}<div class="red small error">{error}</div>{/if}
+  <AddProbe />
 </div>
 
 <style>
+  .error {
+    padding: 4px 12px;
+  }
+
   .list {
     display: flex;
     flex-direction: column;
@@ -256,30 +226,4 @@
     margin-top: 6px;
   }
 
-  form {
-    display: flex;
-    flex-direction: column;
-    gap: 6px;
-    padding: 12px;
-    border-top: 1px solid var(--border);
-    margin-top: 8px;
-  }
-
-  h3 {
-    margin: 0;
-    font-size: 13px;
-    font-weight: 600;
-    color: var(--dim);
-  }
-
-  .opts {
-    display: flex;
-    align-items: center;
-    gap: 12px;
-    flex-wrap: wrap;
-  }
-
-  .opts button {
-    margin-left: auto;
-  }
 </style>

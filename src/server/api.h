@@ -3,6 +3,7 @@
 //
 // REST (JSON):
 //   GET    /api/info                         version, indicator table
+//   GET    /api/interfaces                   the server's IPv4 interfaces [{"name", "address"}]
 //   GET    /api/probes                       probe summaries
 //   POST   /api/probes                       {"source", "name"?, "realtime"?, "priority3"?, "capture"?, "captureDir"?, "autostart"?}
 //   GET    /api/probes/{id}                  summary

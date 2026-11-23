@@ -67,12 +67,19 @@ std::string normalizeSource(std::string_view text)
     return s;
 }
 
+std::string displaySource(const std::string& source)
+{
+    if (!isUrl(source, "srt://")) return source;
+    const auto ep = core::parseSrtUrl(source);
+    return ep ? core::toUrl(*ep, false) : std::string("srt://(unreadable)");
+}
+
 std::filesystem::path defaultCaptureRoot() { return logging::defaultLogDir().parent_path() / "captures"; }
 
 Json toJson(const ProbeConfig& c)
 {
     return {{"name", c.name},
-            {"source", c.source},
+            {"source", displaySource(c.source)}, // never the SRT passphrase
             {"realtime", c.realtime},
             {"priority3", core::priority3ModeName(c.priority3)},
             {"capture", c.capture},
@@ -576,7 +583,7 @@ std::optional<std::string> ProbeManager::add(ProbeConfig config, std::string* er
         p->config = std::move(config);
         probes_.emplace(std::stoull(p->id), p);
     }
-    core::coreLog()->info("Probe {} \"{}\" added: {}", p->id, p->config.name, p->config.source);
+    core::coreLog()->info("Probe {} \"{}\" added: {}", p->id, p->config.name, displaySource(p->config.source));
     if (p->config.autostart) {
         std::string why;
         if (!startProbe(*p, &why)) core::coreLog()->warn("Probe {} didn't start: {}", p->id, why);
