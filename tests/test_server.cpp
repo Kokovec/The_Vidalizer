@@ -78,6 +78,19 @@ TEST_CASE("server: probe config from JSON")
         CHECK(server::cleanSource("\"unbalanced") == "\"unbalanced");
         CHECK_FALSE(server::probeConfigFromJson({{"source", " \"\" "}}, &error)); // nothing left
     }
+    SUBCASE("an address:port without a scheme is UDP")
+    {
+        CHECK(server::normalizeSource("127.0.0.1:1234") == "udp://127.0.0.1:1234");
+        CHECK(server::normalizeSource(" @:1234 ") == "udp://@:1234");
+        CHECK(server::normalizeSource("239.1.1.1:5000?iface=10.0.0.2") == "udp://239.1.1.1:5000?iface=10.0.0.2");
+        CHECK(server::normalizeSource("srt://h:9000") == "srt://h:9000");
+        CHECK(server::normalizeSource(R"(C:\Download\f.ts)") == R"(C:\Download\f.ts)");
+        CHECK(server::normalizeSource("C:1234") == "C:1234"); // a drive, not a host
+        CHECK(server::normalizeSource("f.ts") == "f.ts");
+        const auto c = server::probeConfigFromJson({{"source", "127.0.0.1:1234"}}, &error);
+        REQUIRE(c);
+        CHECK(c->source == "udp://127.0.0.1:1234");
+    }
     SUBCASE("a source is required")
     {
         CHECK_FALSE(server::probeConfigFromJson({{"name", "x"}}, &error));

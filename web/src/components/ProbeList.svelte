@@ -157,7 +157,7 @@
 
   <form onsubmit={add}>
     <h3>Add a probe</h3>
-    <input bind:value={source} placeholder="file path, or udp://, rtp://, srt:// URL" required />
+    <input bind:value={source} placeholder="file path, udp://, rtp:// or srt:// URL, or address:port (UDP)" required />
     <input bind:value={name} placeholder="name (optional)" />
     <div class="opts">
       <label title="Files: read at the stream's own rate (network inputs always are)">

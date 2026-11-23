@@ -39,6 +39,9 @@ Json toJson(const ProbeConfig& c);
 // A source as typed or pasted: surrounding whitespace and one pair of quotes removed
 // (Windows "Copy as path" adds quotes).
 std::string cleanSource(std::string_view s);
+// cleanSource, and an address:port without a scheme ("239.1.1.1:1234", "@:1234") made
+// a udp:// URL: typed bare, it was taken for a file name.
+std::string normalizeSource(std::string_view s);
 // From an API request body: "source" is required; the rest default as above.
 std::optional<ProbeConfig> probeConfigFromJson(const Json& j, std::string* error);
 // Applies the settings in `changes` that may change between runs (not the source).

@@ -44,6 +44,29 @@ std::string cleanSource(std::string_view s)
     return std::string(s);
 }
 
+std::string normalizeSource(std::string_view text)
+{
+    std::string s = cleanSource(text);
+    // "239.1.1.1:1234", "@:1234", "host:1234?iface=..." with no scheme: a UDP stream.
+    // (A Windows path has a colon only after its drive letter, never before digits.)
+    if (s.find("://") != std::string::npos) return s;
+    const std::string_view v = s;
+    const auto query = v.find('?');
+    const std::string_view main = v.substr(0, query);
+    const auto colon = main.rfind(':');
+    if (colon == std::string_view::npos) return s;
+    std::string_view host = main.substr(0, colon);
+    const std::string_view port = main.substr(colon + 1);
+    if (host.starts_with('@')) host.remove_prefix(1);
+    const bool portOk = !port.empty() && port.size() <= 5 &&
+                        std::all_of(port.begin(), port.end(), [](char c) { return c >= '0' && c <= '9'; });
+    const bool hostOk = std::all_of(host.begin(), host.end(), [](char c) {
+        return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '.' || c == '-';
+    });
+    if (portOk && hostOk && host.size() != 1) return "udp://" + s; // not "C:1234"-like
+    return s;
+}
+
 std::filesystem::path defaultCaptureRoot() { return logging::defaultLogDir().parent_path() / "captures"; }
 
 Json toJson(const ProbeConfig& c)
@@ -82,7 +105,7 @@ std::optional<ProbeConfig> probeConfigFromJson(const Json& j, std::string* error
     } catch (const Json::exception& e) {
         return fail(std::string("bad field type: ") + e.what());
     }
-    c.source = cleanSource(c.source);
+    c.source = normalizeSource(c.source);
     c.captureDir = cleanSource(c.captureDir);
     if (c.source.empty()) return fail("\"source\" is empty");
     // Check URLs now, so a typo is a 400 rather than a probe that never starts.
@@ -531,7 +554,7 @@ std::shared_ptr<ProbeManager::Probe> ProbeManager::find(const std::string& id) c
 
 std::optional<std::string> ProbeManager::add(ProbeConfig config, std::string* error)
 {
-    config.source = cleanSource(config.source);
+    config.source = normalizeSource(config.source);
     if (config.source.empty()) {
         if (error) *error = "no source";
         return std::nullopt;
