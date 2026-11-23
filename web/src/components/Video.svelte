@@ -2,7 +2,9 @@
   // Live pictures from the server: it decodes the chosen video PID and streams JPEGs
   // (MJPEG) to an <img>. Decoding runs only while this is on screen: closing the tab
   // closes the stream. No audio yet.
+  import { onDestroy, onMount } from 'svelte';
   import { store } from '../lib/state.svelte.ts';
+  import AudioMeter from './AudioMeter.svelte';
   import { formatCount, pidText } from '../lib/format.ts';
   import type { Snapshot } from '../lib/types.ts';
 
@@ -49,6 +51,22 @@
   }
 
   const v = $derived(s.video);
+
+  // The meters of the program being shown: the audio PIDs of the program(s) holding the
+  // video PID being decoded (or chosen).
+  onMount(() => store.audioShown(true));
+  onDestroy(() => store.audioShown(false));
+  const shownPid = $derived(v?.pid ?? (pid ? Number(pid) : null));
+  const programAudio = $derived.by(() => {
+    if (shownPid == null) return [];
+    const programs = s.programs.filter((p) => p.pmt?.streams.some((es) => es.pid === shownPid));
+    const pids = new Set(programs.flatMap((p) => (p.pmt?.streams ?? []).filter((es) => es.audio).map((es) => es.pid)));
+    return s.audio.pids.filter((a) => pids.has(a.pid));
+  });
+  const audioLabel = (pidNumber: number) => {
+    for (const p of s.programs) for (const es of p.pmt?.streams ?? []) if (es.pid === pidNumber) return `${pidText(es.pid)} ${es.description}`;
+    return pidText(pidNumber);
+  };
 </script>
 
 <div class="video">
@@ -81,15 +99,24 @@
       {/if}
     </span>
   </div>
-  <div class="frame">
-    {#if videoStreams.length > 0 && !failed}
-      {#key src}
-        <img {src} alt="Live video" onerror={retry} />
-      {/key}
+  <div class="stage">
+    <div class="frame">
+      {#if videoStreams.length > 0 && !failed}
+        {#key src}
+          <img {src} alt="Live video" onerror={retry} />
+        {/key}
+      {/if}
+    </div>
+    {#if programAudio.length}
+      <div class="meters">
+        {#each programAudio as a (a.pid)}
+          <AudioMeter info={a} label={audioLabel(a.pid)} compact />
+        {/each}
+      </div>
     {/if}
   </div>
   <div class="dim small">
-    Pictures are decoded on the server and sent as JPEG; audio isn't played here yet.
+    Pictures are decoded on the server and sent as JPEG; the meters show the program's audio levels (no sound).
     {#if s.state !== 'Running'}The analysis has {s.state.toLowerCase()}: this is its last picture.{/if}
   </div>
 </div>
@@ -110,8 +137,34 @@
     flex-wrap: wrap;
   }
 
+  .stage {
+    flex: 1;
+    min-height: 0;
+    display: flex;
+    gap: 10px;
+  }
+
+  .meters {
+    width: 280px;
+    flex-shrink: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+    overflow: auto;
+  }
+
+  @media (max-width: 900px) {
+    .stage {
+      flex-direction: column;
+    }
+    .meters {
+      width: auto;
+    }
+  }
+
   .frame {
     flex: 1;
+    min-width: 0;
     min-height: 0;
     display: flex;
     align-items: center;

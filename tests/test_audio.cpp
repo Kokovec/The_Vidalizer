@@ -196,3 +196,74 @@ TEST_CASE("VideoDecoder: with a clock, a picture waits for its PTS")
     CHECK(*pic.pts >= first + 23 * 3600); // the last PES (dropped, unterminated) may be a B picture
     CHECK_FALSE(d.takePicture(pic));
 }
+
+// ---------------------------------------------------------------------------
+// AudioMeter
+
+#include "video/audio_meter.h"
+
+#include <cmath>
+
+namespace {
+// `seconds` of stereo at 48 kHz: a 1 kHz sine of `amplitude` on the left, `right` on the right.
+video::AudioChunk stereoSine(double seconds, float amplitude, float right)
+{
+    video::AudioChunk c;
+    c.sampleRate = 48000;
+    c.channels = 2;
+    const auto frames = static_cast<std::size_t>(seconds * c.sampleRate);
+    c.samples.resize(frames * 2);
+    for (std::size_t i = 0; i < frames; ++i) {
+        c.samples[2 * i] = amplitude * static_cast<float>(std::sin(2 * 3.14159265358979 * 1000.0 * static_cast<double>(i) / 48000.0));
+        c.samples[2 * i + 1] = right;
+    }
+    return c;
+}
+} // namespace
+
+TEST_CASE("audio meter: peak, RMS, silence and clipping")
+{
+    video::AudioMeter m;
+    m.feed(stereoSine(1.0, 0.5f, 0.0f)); // left: sine at -6 dBFS peak; right: silent
+    const auto r = m.read();
+    REQUIRE(r.channels.size() == 2);
+    CHECK(r.sampleRate == 48000);
+    CHECK(r.seconds == doctest::Approx(1.0));
+    CHECK(r.channels[0].peakDb == doctest::Approx(-6.02).epsilon(0.01));
+    CHECK(r.channels[0].rmsDb == doctest::Approx(-9.03).epsilon(0.01)); // a sine's RMS is 3 dB under its peak
+    CHECK(r.channels[0].holdDb == doctest::Approx(-6.02).epsilon(0.01));
+    CHECK(r.channels[0].silentFor == 0.0);
+    CHECK(r.channels[1].peakDb == video::AudioMeter::kFloorDb);
+    CHECK(r.channels[1].silentFor == doctest::Approx(1.0));
+    CHECK(r.clipped == 0);
+
+    SUBCASE("the hold keeps a peak for 2 s; silence ends when sound comes")
+    {
+        m.feed(stereoSine(0.5, 0.05f, 0.25f)); // quieter left (-26 dB), right wakes up
+        const auto q = m.read();
+        CHECK(q.channels[0].peakDb == doctest::Approx(-26.0).epsilon(0.01));
+        CHECK(q.channels[0].holdDb == doctest::Approx(-6.02).epsilon(0.01)); // still within 2 s
+        CHECK(q.channels[1].silentFor == 0.0);
+        m.feed(stereoSine(2.0, 0.05f, 0.25f));
+        CHECK(m.read().channels[0].holdDb == doctest::Approx(-26.0).epsilon(0.01)); // the -6 dB peak aged out
+    }
+    SUBCASE("full-scale samples are counted")
+    {
+        m.feed(stereoSine(0.1, 1.2f, 0.0f));
+        CHECK(m.read().clipped > 0);
+        CHECK(m.read().channels[0].peakDb > 0.0);
+    }
+    SUBCASE("a new format starts over")
+    {
+        video::AudioChunk mono;
+        mono.sampleRate = 44100;
+        mono.channels = 1;
+        mono.samples.assign(44100, 0.1f);
+        m.feed(mono);
+        const auto q = m.read();
+        CHECK(q.channels.size() == 1);
+        CHECK(q.sampleRate == 44100);
+        CHECK(q.seconds == doctest::Approx(1.0));
+        CHECK(q.channels[0].rmsDb == doctest::Approx(-20.0).epsilon(0.01));
+    }
+}

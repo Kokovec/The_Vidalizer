@@ -195,6 +195,46 @@ TEST_CASE("server: video as JPEG while someone watches")
     CHECK(again->closed());
 }
 
+TEST_CASE("server: audio meters while someone watches")
+{
+    server::ProbeManager probes;
+    server::ProbeConfig c;
+    c.source = std::string(VIDALIZER_TEST_DATA) + "/audio_4codecs.ts"; // MP2, AAC, AC-3, E-AC-3 sine tones
+    c.realtime = true;
+    c.autostart = false;
+    const auto id = probes.add(c);
+    REQUIRE(id);
+    CHECK(probes.snapshot(*id)->at("audio")["pids"].empty()); // nobody watching
+
+    auto watch = probes.watchAudio(*id);
+    REQUIRE(watch);
+    REQUIRE(probes.start(*id));
+    // Wait until every PID has measured some audio.
+    server::Json last;
+    const bool measured = waitFor([&] {
+        const auto a = probes.snapshot(*id)->at("audio");
+        last = a;
+        if (a["pids"].size() != 4) return false;
+        for (const auto& p : a["pids"])
+            if (p["seconds"].get<double>() < 0.2) return false;
+        return true;
+    }, 10s);
+    REQUIRE_MESSAGE(measured, last.dump());
+    const auto audio = probes.snapshot(*id)->at("audio");
+    CHECK(audio["watchers"] == 1);
+    for (const auto& p : audio["pids"]) {
+        INFO(p.dump());
+        REQUIRE_FALSE(p["levels"].empty());
+        // ffmpeg's sine source: amplitude 1/8, about -18 dBFS
+        CHECK(p["levels"][0]["peak"].get<double>() > -30.0);
+        CHECK(p["levels"][0]["peak"].get<double>() < 0.0);
+    }
+
+    watch.reset(); // the last watcher: decoders stop, levels go
+    CHECK(probes.snapshot(*id)->at("audio")["pids"].empty());
+    CHECK_FALSE(probes.watchAudio("99"));
+}
+
 TEST_CASE("server: a restart can change settings (not the source)")
 {
     server::ProbeConfig c;

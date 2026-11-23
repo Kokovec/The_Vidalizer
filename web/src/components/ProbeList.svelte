@@ -14,6 +14,22 @@
   // (files only) and capture.
   let restartRealtime = $state<Record<string, boolean>>({});
   let restartCapture = $state<Record<string, boolean>>({});
+
+  // Remove asks again in the page (click twice within 3 s): the browser's confirm()
+  // can be switched off for a page ("don't show more dialogs"), and then answers
+  // Cancel silently, so the button seemed dead.
+  let removeArmed = $state<string | null>(null);
+  let disarm: ReturnType<typeof setTimeout> | undefined;
+  function removeClicked(p: ProbeSummary) {
+    clearTimeout(disarm);
+    if (removeArmed === p.id) {
+      removeArmed = null;
+      void act(() => store.removeProbe(p.id));
+      return;
+    }
+    removeArmed = p.id;
+    disarm = setTimeout(() => (removeArmed = null), 3000);
+  }
   const isFile = (p: ProbeSummary) => !/^(udp|rtp|srt):\/\//i.test(p.config.source);
 
   function startedText(p: ProbeSummary): string {
@@ -102,10 +118,12 @@
           </button>
           <button
             class="remove"
+            class:armed={removeArmed === p.id}
+            title={removeArmed === p.id ? `Click again to remove "${p.config.name}"` : 'Remove this probe'}
             onclick={(e) => {
               e.stopPropagation();
-              if (confirm(`Remove probe "${p.config.name}"?`)) act(() => store.removeProbe(p.id));
-            }}>Remove</button
+              removeClicked(p);
+            }}>{removeArmed === p.id ? 'Remove?' : 'Remove'}</button
           >
         </div>
         <!-- Applied by Start/Restart; they stay with the probe for later runs. -->
@@ -222,6 +240,12 @@
 
   .remove {
     margin-left: auto;
+  }
+
+  .remove.armed {
+    background: var(--red);
+    border-color: var(--red);
+    color: #fff;
   }
 
   .options {

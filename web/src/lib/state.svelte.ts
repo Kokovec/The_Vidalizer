@@ -73,6 +73,7 @@ class Store {
   private lastBitrateSeq = 0;
   private lastClipSeq = 0;
   private pending: EventsMessage[] | null = null; // queued while history loads
+  private audioViews = 0; // panels showing audio meters (they ask the server to meter)
 
   get selected(): ProbeSummary | undefined {
     return this.probes.find((p) => p.id === this.selectedId);
@@ -206,6 +207,7 @@ class Store {
     this.loading = true;
     this.pending = [];
     this.send({ subscribe: [id] });
+    this.syncAudio();
     try {
       const [snapshot, errors, alarms, bitrates, clips] = await Promise.all([
         api<Snapshot>(`/api/probes/${id}/snapshot`),
@@ -233,6 +235,18 @@ class Store {
     } finally {
       if (this.selectedId === id) this.loading = false;
     }
+  }
+
+  // ---- audio meters ---------------------------------------------------------
+  // A panel showing meters calls audioShown(true) when it appears and (false) when it
+  // goes; while any is shown, the server meters the selected probe's audio.
+  audioShown(on: boolean) {
+    this.audioViews = Math.max(0, this.audioViews + (on ? 1 : -1));
+    this.syncAudio();
+  }
+
+  private syncAudio() {
+    this.send({ audio: this.audioViews > 0 ? this.selectedId : null });
   }
 
   // ---- probe control --------------------------------------------------------

@@ -10,11 +10,13 @@
   import Bitrate from './components/Bitrate.svelte';
   import Captures from './components/Captures.svelte';
   import Video from './components/Video.svelte';
+  import Audio from './components/Audio.svelte';
 
-  type Tab = 'alarms' | 'video' | 'pids' | 'bitrate' | 'captures';
+  type Tab = 'alarms' | 'video' | 'audio' | 'pids' | 'bitrate' | 'captures';
   const tabs: { id: Tab; label: string }[] = [
     { id: 'alarms', label: 'Alarms' },
     { id: 'video', label: 'Video' },
+    { id: 'audio', label: 'Audio' },
     { id: 'pids', label: 'PIDs' },
     { id: 'bitrate', label: 'Bitrate' },
     { id: 'captures', label: 'Captures' },
@@ -101,6 +103,8 @@
               <Alarms snapshot={store.snapshot} />
             {:else if tab === 'video'}
               <Video snapshot={store.snapshot} />
+            {:else if tab === 'audio'}
+              <Audio snapshot={store.snapshot} />
             {:else if tab === 'pids'}
               <Pids snapshot={store.snapshot} />
             {:else if tab === 'bitrate'}

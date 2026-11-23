@@ -313,9 +313,172 @@ Json ProbeManager::videoJson(const VideoWatch::Video& v)
     return j;
 }
 
+// ---------------------------------------------------------------------------
+// Audio meters: while someone watches, every decodable audio PID in the PMTs gets a
+// decoder, fed by the packet tap through a table it reads without locking; a thread
+// moves the decoded audio into each PID's meter (10 Hz) and re-reads the PMTs (1 Hz).
+
+struct ProbeManager::AudioWatch::Audio {
+    struct Entry {
+        Entry(core::Pid p, core::AudioCoding c) : pid(p), coding(c) { decoder.start(p, c); }
+        core::Pid pid;
+        core::AudioCoding coding;
+        video::AudioDecoder decoder;
+        mutable std::mutex mutex; // meter
+        video::AudioMeter meter;
+    };
+    using Table = std::vector<std::shared_ptr<Entry>>;
+
+    std::atomic<std::shared_ptr<const Table>> table{std::make_shared<const Table>()};
+    const app::Session* session = nullptr; // guarded by mutex
+    std::atomic<int> watchers{0};
+    std::mutex mutex; // the fields below
+    std::condition_variable cv;
+    bool closing = false;
+    std::uint64_t generation = 0;
+    std::thread thread;
+
+    // Session worker thread, every packet.
+    void tap(std::span<const std::uint8_t> packet, core::Pid pid)
+    {
+        if (watchers.load(std::memory_order_relaxed) == 0) return;
+        const auto t = table.load();
+        for (const auto& e : *t)
+            if (e->pid == pid) {
+                e->decoder.pushPacket(packet, pid);
+                return;
+            }
+    }
+
+    bool addWatcher()
+    {
+        std::lock_guard lock(mutex);
+        if (closing) return false;
+        ++watchers;
+        if (!thread.joinable()) { // the first watcher (the last one leaving joins it)
+            const std::uint64_t gen = ++generation;
+            thread = std::thread([this, gen] { loop(gen); });
+        }
+        return true;
+    }
+
+    void removeWatcher()
+    {
+        std::thread t;
+        {
+            std::lock_guard lock(mutex);
+            if (--watchers > 0) return;
+            ++generation;
+            t = std::move(thread);
+        }
+        cv.notify_all();
+        if (t.joinable()) t.join();
+        table.store(std::make_shared<const Table>()); // decoders stop with their entries
+    }
+
+    void loop(std::uint64_t gen)
+    {
+        for (int tick = 0;; ++tick) {
+            {
+                std::unique_lock lock(mutex);
+                if (tick > 0) cv.wait_for(lock, std::chrono::milliseconds(100), [&] { return generation != gen || closing; });
+                if (generation != gen || closing) return;
+                // The PMTs once a second; every tick while there's nothing to meter yet
+                // (the meters open before the probe starts, or before its PMTs come).
+                if (session && (tick % 10 == 0 || table.load()->empty())) refresh(*session);
+            }
+            std::vector<video::AudioChunk> chunks;
+            for (const auto& e : *table.load()) {
+                chunks.clear();
+                e->decoder.takeChunks(chunks);
+                std::lock_guard lock(e->mutex);
+                for (const auto& c : chunks) e->meter.feed(c);
+            }
+        }
+    }
+
+    // The decodable audio PIDs of the current PMTs; entries kept for PIDs that stay.
+    void refresh(const app::Session& s) // mutex held (session stays valid)
+    {
+        std::map<core::Pid, core::AudioCoding> wanted;
+        for (const auto& [num, prog] : s.snapshot().programs) {
+            if (!prog.pmt) continue;
+            for (const auto& es : prog.pmt->streams) {
+                const core::AudioCoding coding = core::audioCoding(es);
+                if (video::AudioDecoder::canDecode(coding)) wanted.emplace(es.pid, coding);
+            }
+        }
+        const auto current = table.load();
+        bool same = current->size() == wanted.size();
+        for (const auto& e : *current) same = same && wanted.contains(e->pid) && wanted.at(e->pid) == e->coding;
+        if (same) return;
+        auto next = std::make_shared<Table>();
+        for (const auto& [pid, coding] : wanted) {
+            const auto it = std::find_if(current->begin(), current->end(), [&](const auto& e) { return e->pid == pid && e->coding == coding; });
+            next->push_back(it != current->end() ? *it : std::make_shared<Entry>(pid, coding));
+        }
+        table.store(std::move(next));
+    }
+
+    void reset() { table.store(std::make_shared<const Table>()); } // a new run: decoders start over
+
+    void close()
+    {
+        std::thread t;
+        {
+            std::lock_guard lock(mutex);
+            closing = true;
+            ++generation;
+            t = std::move(thread);
+            session = nullptr;
+        }
+        cv.notify_all();
+        if (t.joinable()) t.join();
+        table.store(std::make_shared<const Table>());
+    }
+};
+
+ProbeManager::AudioWatch::~AudioWatch() { a_->removeWatcher(); }
+
+std::unique_ptr<ProbeManager::AudioWatch> ProbeManager::watchAudio(const std::string& id)
+{
+    const auto p = find(id);
+    if (!p || !p->audio->addWatcher()) return nullptr;
+    return std::unique_ptr<AudioWatch>(new AudioWatch(p->audio));
+}
+
+Json ProbeManager::audioJson(const AudioWatch::Audio& a)
+{
+    Json pids = Json::array();
+    for (const auto& e : *a.table.load()) {
+        const video::AudioStats s = e->decoder.stats();
+        video::AudioMeter::Reading r;
+        {
+            std::lock_guard lock(e->mutex);
+            r = e->meter.read();
+        }
+        Json levels = Json::array();
+        for (const auto& c : r.channels)
+            levels.push_back({{"peak", c.peakDb}, {"rms", c.rmsDb}, {"hold", c.holdDb}, {"silentFor", c.silentFor}});
+        pids.push_back({{"pid", e->pid},
+                        {"coding", core::audioCodingName(e->coding)},
+                        {"sampleRate", s.sampleRate},
+                        {"channels", s.channels},
+                        {"layout", s.layout},
+                        {"profile", s.profile},
+                        {"bitrate", s.bitrate},
+                        {"decodeErrors", s.decodeErrors},
+                        {"clipped", r.clipped},
+                        {"seconds", r.seconds},
+                        {"levels", std::move(levels)}});
+    }
+    return {{"watchers", a.watchers.load()}, {"pids", std::move(pids)}};
+}
+
 ProbeManager::Probe::~Probe()
 {
     if (video) video->close();
+    if (audio) audio->close();
 }
 
 // ---------------------------------------------------------------------------
@@ -376,8 +539,13 @@ std::optional<std::string> ProbeManager::add(ProbeConfig config, std::string* er
     auto p = std::make_shared<Probe>();
     p->video = std::make_shared<VideoWatch::Video>();
     p->video->session = &p->session;
-    p->session.setPacketTap([v = p->video.get()](std::span<const std::uint8_t> packet, core::Pid pid,
-                                                 std::uint8_t streamType, core::Time) { v->tap(packet, pid, streamType); });
+    p->audio = std::make_shared<AudioWatch::Audio>();
+    p->audio->session = &p->session;
+    p->session.setPacketTap([v = p->video.get(), a = p->audio.get()](std::span<const std::uint8_t> packet, core::Pid pid,
+                                                                     std::uint8_t streamType, core::Time) {
+        v->tap(packet, pid, streamType);
+        a->tap(packet, pid);
+    });
     {
         std::lock_guard lock(mutex_);
         p->id = std::to_string(nextId_++);
@@ -451,6 +619,7 @@ bool ProbeManager::startProbe(Probe& p, std::string* error)
         std::lock_guard lock(p.mutex);
         p.session.stop();
         p.video->reset();
+        p.audio->reset();
         ++p.run;
         p.startedAt = std::chrono::duration_cast<std::chrono::milliseconds>(
                           std::chrono::system_clock::now().time_since_epoch())
@@ -548,6 +717,7 @@ std::optional<Json> ProbeManager::snapshot(const std::string& id) const
     j["id"] = p->id;
     j["run"] = p->run;
     j["video"] = videoJson(*p->video);
+    j["audio"] = audioJson(*p->audio);
     return j;
 }
 

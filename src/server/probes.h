@@ -5,6 +5,8 @@
 
 #include "app/session.h"
 #include "server/json.h"
+#include "video/audio_decoder.h"
+#include "video/audio_meter.h"
 #include "video/jpeg_encoder.h"
 #include "video/video_decoder.h"
 
@@ -113,6 +115,23 @@ public:
     // The newest picture as JPEG, if there is one (only while or after someone watched).
     std::optional<std::vector<std::uint8_t>> latestPicture(const std::string& id) const;
 
+    // ---- Audio meters: every decodable audio PID, decoded only while someone watches ----
+    class AudioWatch {
+    public:
+        ~AudioWatch();
+        AudioWatch(const AudioWatch&) = delete;
+        AudioWatch& operator=(const AudioWatch&) = delete;
+
+    private:
+        friend class ProbeManager;
+        struct Audio;
+        explicit AudioWatch(std::shared_ptr<Audio> a) : a_(std::move(a)) {}
+        std::shared_ptr<Audio> a_;
+    };
+    // While the returned watch exists, the probe's snapshot carries "audio" levels.
+    // nullptr if there's no such probe.
+    std::unique_ptr<AudioWatch> watchAudio(const std::string& id);
+
     // Drains every probe's session once. The pump thread calls it; tests may too.
     PumpResult pump();
     void setPumpListener(PumpListener listener);
@@ -129,8 +148,9 @@ private:
     struct Probe {
         std::string id;
         ProbeConfig config;
-        // Before the session: it outlives the session's worker, which feeds it packets.
+        // Before the session: they outlive the session's worker, which feeds them packets.
         std::shared_ptr<VideoWatch::Video> video;
+        std::shared_ptr<AudioWatch::Audio> audio;
         app::Session session;
         mutable std::mutex mutex; // guards the fields below
         std::string startError;
@@ -146,6 +166,7 @@ private:
     bool startProbe(Probe& p, std::string* error);
     static Json summaryOf(const Probe& p);
     static Json videoJson(const VideoWatch::Video& v);
+    static Json audioJson(const AudioWatch::Audio& a);
 
     mutable std::mutex mutex_; // guards probes_, nextId_, listener_
     std::map<std::uint64_t, std::shared_ptr<Probe>> probes_; // by id (ids are decimal numbers in the API)

@@ -138,6 +138,7 @@ struct ApiServer::Impl {
     struct Client {
         bool all = false;
         std::set<std::string> probes;
+        std::unique_ptr<ProbeManager::AudioWatch> audio; // meters for one probe, while this client shows them
     };
     std::mutex wsMutex;
     std::map<mg_connection*, Client> clients;
@@ -371,16 +372,30 @@ struct ApiServer::Impl {
         if (opcode == MG_WEBSOCKET_OPCODE_CONNECTION_CLOSE) return 0;
         if (opcode != MG_WEBSOCKET_OPCODE_TEXT) return 1;
         const Json msg = Json::parse(std::string_view(data, len), nullptr, false);
-        if (msg.is_object() && msg.contains("subscribe")) {
-            Client c;
+        if (!msg.is_object()) return 1;
+        if (msg.contains("subscribe")) {
+            bool all = false;
+            std::set<std::string> ids;
             const Json& s = msg["subscribe"];
             if (s.is_string() && s.get<std::string>() == "*")
-                c.all = true;
+                all = true;
             else if (s.is_array())
                 for (const auto& id : s)
-                    if (id.is_string()) c.probes.insert(id.get<std::string>());
+                    if (id.is_string()) ids.insert(id.get<std::string>());
             std::lock_guard lock(impl->wsMutex);
-            impl->clients[conn] = std::move(c);
+            Client& c = impl->clients[conn];
+            c.all = all;
+            c.probes = std::move(ids);
+        }
+        if (msg.contains("audio")) { // {"audio": "ID"} meters on for that probe, {"audio": null} off
+            const Json& a = msg["audio"];
+            std::unique_ptr<ProbeManager::AudioWatch> next;
+            if (a.is_string()) next = impl->probes.watchAudio(a.get<std::string>());
+            std::unique_ptr<ProbeManager::AudioWatch> old; // released outside the lock (may join a thread)
+            {
+                std::lock_guard lock(impl->wsMutex);
+                old = std::exchange(impl->clients[conn].audio, std::move(next));
+            }
         }
         return 1;
     }
@@ -388,8 +403,12 @@ struct ApiServer::Impl {
     static void onWsClose(const mg_connection* conn, void* self)
     {
         auto* impl = static_cast<Impl*>(self);
+        std::unique_ptr<ProbeManager::AudioWatch> audio; // released outside the lock
         std::lock_guard lock(impl->wsMutex);
-        impl->clients.erase(const_cast<mg_connection*>(conn));
+        const auto it = impl->clients.find(const_cast<mg_connection*>(conn));
+        if (it == impl->clients.end()) return;
+        audio = std::move(it->second.audio);
+        impl->clients.erase(it);
     }
 
     static void write(mg_connection* conn, const std::string& text) // caller holds wsMutex
@@ -499,8 +518,9 @@ void ApiServer::stop()
     mg_stop(impl_->ctx);
     impl_->ctx = nullptr;
     impl_->port = 0;
+    std::map<mg_connection*, Impl::Client> clients; // declared first: destroyed after the lock is released
     std::lock_guard lock(impl_->wsMutex);
-    impl_->clients.clear();
+    clients.swap(impl_->clients); // (their audio watches may join a thread)
 }
 
 int ApiServer::port() const { return impl_ ? impl_->port : 0; }

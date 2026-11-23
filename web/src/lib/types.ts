@@ -136,6 +136,27 @@ export interface Snapshot {
   dvbNetwork: { networkId: number; name: string } | null;
   capture: { enabled: boolean; recording: boolean; clips: number; heldOff: number };
   video: VideoInfo;
+  audio: AudioInfo;
+}
+
+// Audio meters (while someone shows them): every decodable audio PID.
+export interface AudioInfo {
+  watchers: number;
+  pids: AudioPidInfo[];
+}
+
+export interface AudioPidInfo {
+  pid: number;
+  coding: string;
+  sampleRate: number;
+  channels: number;
+  layout: string; // "stereo", "5.1(side)", ...
+  profile: string;
+  bitrate: number;
+  decodeErrors: number;
+  clipped: number; // samples at full scale, since the meters started
+  seconds: number; // audio measured
+  levels: { peak: number; rms: number; hold: number; silentFor: number }[]; // dBFS, per channel
 }
 
 export interface VideoInfo {

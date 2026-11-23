@@ -186,6 +186,7 @@ vid_warnings(vidalizer_core)
 # ---------------------------------------------------------------------------
 add_library(vidalizer_video STATIC
   src/video/audio_decoder.cpp
+  src/video/audio_meter.cpp
   src/video/ffmpeg_common.cpp
   src/video/jpeg_encoder.cpp
   src/video/video_decoder.cpp
