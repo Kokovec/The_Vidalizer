@@ -2,6 +2,7 @@
 
 #include "core/pcr_clock.h"
 #include "core/psi.h"
+#include "core/scte35.h"
 #include "core/section.h"
 #include "core/si.h"
 #include "core/tr101290.h"
@@ -97,6 +98,7 @@ public:
     // with its PID and time, before it's checked: an error it causes is reported
     // after the packet itself.
     using PacketCallback = std::function<void(std::span<const std::uint8_t> packet, Pid pid, Time time)>;
+    using CueCallback = std::function<void(const CueEvent&)>;
 
     explicit Analyzer(AnalyzerOptions options = {});
 
@@ -116,8 +118,19 @@ public:
     void setErrorCallback(ErrorCallback cb) { onError_ = std::move(cb); }
     void setAlarmCallback(AlarmCallback cb) { onAlarm_ = std::move(cb); }
     void setPacketCallback(PacketCallback cb) { onPacket_ = std::move(cb); }
+    // SCTE 35 cue messages (splice_info_section on PIDs with stream_type 0x86).
+    void setCueCallback(CueCallback cb) { onCue_ = std::move(cb); }
+    const std::deque<CueEvent>& cues() const { return cues_; } // the latest kMaxCues
+    std::uint64_t cueCount() const { return cueCount_; }
+    static constexpr std::size_t kMaxCues = 1000;
 
     std::vector<ActiveAlarm> activeAlarms() const;
+
+    // Content checks (kContentChecks), judged outside the analyzer on decoded pictures
+    // and sound: a condition alarm on `pid` raised now (one error), or its end. Call
+    // on the feeding thread, between feed()s.
+    void raiseContent(Indicator i, Pid pid, std::string detail);
+    void clearContent(Indicator i, Pid pid);
 
     const AnalyzerOptions& options() const { return options_; }
     Time now() const { return now_; }
@@ -245,6 +258,11 @@ private:
     ErrorCallback onError_;
     AlarmCallback onAlarm_;
     PacketCallback onPacket_;
+    CueCallback onCue_;
+    std::deque<CueEvent> cues_;
+    std::uint64_t cueCount_ = 0;
+    std::map<Pid, Pid> cuePids_; // SCTE 35 PIDs from the PMTs -> their program's PCR PID
+    void handleCue(Pid pid, std::span<const std::uint8_t> section);
 
     std::map<Pid, PidStats> pidStats_;
     std::map<Pid, PidState> pidState_;

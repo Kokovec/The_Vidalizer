@@ -111,6 +111,21 @@ const char* indicatorRule(Indicator i)
         return "PTS_DTS_flags '01' (forbidden), a DTS later than its PTS, or on a video or audio\n"
                "PID a decode time (DTS, else PTS) earlier than the previous PES's without the\n"
                "discontinuity_indicator. Not part of TR 101 290.";
+    case Indicator::BlackPicture:
+        return "98% of the picture at or below 10% of the luma range above black, for 2 s.\n"
+               "Content check on the decoded video; not part of TR 101 290.";
+    case Indicator::FrozenPicture:
+        return "No region of the picture (16 x 9 grid) changing by more than 2 luma levels (mean)\n"
+               "for 5 s. Black pictures are C.1 only. Content check; not part of TR 101 290.";
+    case Indicator::AudioSilence:
+        return "Every channel of an audio PID below -60 dBFS (RMS of 100 ms blocks) for 5 s.\n"
+               "Content check; not part of TR 101 290.";
+    case Indicator::LoudnessError:
+        return "Gated loudness (ITU-R BS.1770-4) over the last 30 s more than 5 LU from the\n"
+               "-23 LUFS target (EBU R128). Silence is C.3. Content check; not part of TR 101 290.";
+    case Indicator::CaptionsMissing:
+        return "A video PID that carried closed captions (CEA-608/708) with none for 10 s.\n"
+               "Content check; not part of TR 101 290.";
     case Indicator::Count: break;
     }
     return "";
@@ -625,10 +640,27 @@ void App::drawTr101290Panel()
     const bool anyPcr =
         std::any_of(snap_.pids.begin(), snap_.pids.end(), [](const auto& kv) { return kv.second.pcrCount > 0; });
     const ImGuiTableFlags flags = ImGuiTableFlags_RowBg | ImGuiTableFlags_BordersInnerH | ImGuiTableFlags_SizingFixedFit;
-    for (int priority = 1; priority <= core::kPesChecks; ++priority) {
-        static const char* kTitles[] = {"", "Priority 1", "Priority 2", "Priority 3 (DVB SI)", "PES checks (not TR 101 290)"};
-        static const char* kIds[] = {"", "p1", "p2", "p3", "pes"};
+    for (int priority = 1; priority <= core::kContentChecks; ++priority) {
+        static const char* kTitles[] = {"", "Priority 1", "Priority 2", "Priority 3 (DVB SI)", "PES checks (not TR 101 290)",
+                                        "Content checks (decoded pictures and sound)"};
+        static const char* kIds[] = {"", "p1", "p2", "p3", "pes", "content"};
         ImGui::SeparatorText(kTitles[priority]);
+        if (priority == core::kContentChecks) {
+            ImGui::Checkbox("Check content", &contentChecks_);
+            ImGui::SetItemTooltip("Black and frozen pictures, silent audio, loudness off the -23 LUFS target,\n"
+                                  "captions that stop. Decodes every video and audio stream, so it runs only\n"
+                                  "on real-time inputs (network, or a file read in real time).\n"
+                                  "Alarms come about a second after the picture or sound (decoding).\n"
+                                  "Applies to the next analysis started.");
+            if (contentChecks_ != (snap_.content.has_value() || snap_.contentNote != "off")) {
+                ImGui::SameLine();
+                ImGui::TextDisabled("(from the next analysis)");
+            }
+            if (!snap_.content) {
+                ImGui::TextDisabled("Not checked in this analysis: %s.", snap_.contentNote.c_str());
+                continue;
+            }
+        }
         if (priority == 3) {
             static const char* kModes[] = {"Auto (DVB streams only)", "On", "Off"};
             int mode = static_cast<int>(priority3_);
@@ -921,52 +953,93 @@ void App::drawAlarmsPanel()
     }
 
     const std::string historyTab = std::format("Alarm history ({})###history", alarmHistory_.size());
-    if (!ImGui::BeginTabItem(historyTab.c_str())) {
-        ImGui::EndTabBar();
-        ImGui::End();
-        return;
-    }
-    ImGui::Checkbox("Auto-scroll", &alarmsAutoScroll_);
-    ImGui::SameLine();
-    if (ImGui::Button("Clear")) alarmHistory_.clear();
+    if (ImGui::BeginTabItem(historyTab.c_str())) {
+        ImGui::Checkbox("Auto-scroll", &alarmsAutoScroll_);
+        ImGui::SameLine();
+        if (ImGui::Button("Clear")) alarmHistory_.clear();
 
-    if (ImGui::BeginTable("history", 5, flags)) {
-        // Fixed widths from sample text: auto-fit would only see the rows visible on the first frame.
-        ImGui::TableSetupScrollFreeze(0, 1);
-        ImGui::TableSetupColumn("Stream time", ImGuiTableColumnFlags_WidthFixed, width("00:00:00.000"));
-        ImGui::TableSetupColumn("Event", ImGuiTableColumnFlags_WidthFixed, width("RAISE"));
-        ImGui::TableSetupColumn("Indicator", ImGuiTableColumnFlags_WidthFixed, width("1.4 Continuity_count_error"));
-        ImGui::TableSetupColumn("PID", ImGuiTableColumnFlags_WidthFixed, width("0x0000"));
-        ImGui::TableSetupColumn("Detail", ImGuiTableColumnFlags_WidthStretch);
-        ImGui::TableHeadersRow();
+        if (ImGui::BeginTable("history", 5, flags)) {
+            // Fixed widths from sample text: auto-fit would only see the rows visible on the first frame.
+            ImGui::TableSetupScrollFreeze(0, 1);
+            ImGui::TableSetupColumn("Stream time", ImGuiTableColumnFlags_WidthFixed, width("00:00:00.000"));
+            ImGui::TableSetupColumn("Event", ImGuiTableColumnFlags_WidthFixed, width("RAISE"));
+            ImGui::TableSetupColumn("Indicator", ImGuiTableColumnFlags_WidthFixed, width("1.4 Continuity_count_error"));
+            ImGui::TableSetupColumn("PID", ImGuiTableColumnFlags_WidthFixed, width("0x0000"));
+            ImGui::TableSetupColumn("Detail", ImGuiTableColumnFlags_WidthStretch);
+            ImGui::TableHeadersRow();
 
-        ImGuiListClipper clipper;
-        clipper.Begin(static_cast<int>(alarmHistory_.size()));
-        while (clipper.Step()) {
-            for (int i = clipper.DisplayStart; i < clipper.DisplayEnd; ++i) {
-                const auto& e = alarmHistory_[static_cast<std::size_t>(i)];
-                const bool raised = e.transition == core::AlarmTransition::Raised;
-                ImGui::TableNextRow();
-                ImGui::TableNextColumn();
-                ImGui::TextUnformatted(formatTime(e.time).c_str());
-                ImGui::TableNextColumn();
-                ImGui::TextColored(raised ? kRed : kGreen, raised ? "RAISE" : "CLEAR");
-                ImGui::TableNextColumn();
-                ImGui::Text("%s %s", core::info(e.indicator).id, core::info(e.indicator).name);
-                ImGui::TableNextColumn();
-                ImGui::TextUnformatted(pidText(e.pid).c_str());
-                ImGui::TableNextColumn();
-                if (raised)
-                    ImGui::TextUnformatted(e.detail.c_str());
-                else
-                    ImGui::TextDisabled("%llu error%s over %.3f s", static_cast<unsigned long long>(e.errors),
-                                        e.errors == 1 ? "" : "s", seconds(e.time - e.raisedAt));
+            ImGuiListClipper clipper;
+            clipper.Begin(static_cast<int>(alarmHistory_.size()));
+            while (clipper.Step()) {
+                for (int i = clipper.DisplayStart; i < clipper.DisplayEnd; ++i) {
+                    const auto& e = alarmHistory_[static_cast<std::size_t>(i)];
+                    const bool raised = e.transition == core::AlarmTransition::Raised;
+                    ImGui::TableNextRow();
+                    ImGui::TableNextColumn();
+                    ImGui::TextUnformatted(formatTime(e.time).c_str());
+                    ImGui::TableNextColumn();
+                    ImGui::TextColored(raised ? kRed : kGreen, raised ? "RAISE" : "CLEAR");
+                    ImGui::TableNextColumn();
+                    ImGui::Text("%s %s", core::info(e.indicator).id, core::info(e.indicator).name);
+                    ImGui::TableNextColumn();
+                    ImGui::TextUnformatted(pidText(e.pid).c_str());
+                    ImGui::TableNextColumn();
+                    if (raised)
+                        ImGui::TextUnformatted(e.detail.c_str());
+                    else
+                        ImGui::TextDisabled("%llu error%s over %.3f s", static_cast<unsigned long long>(e.errors),
+                                            e.errors == 1 ? "" : "s", seconds(e.time - e.raisedAt));
+                }
             }
+            if (alarmsAutoScroll_ && ImGui::GetScrollY() >= ImGui::GetScrollMaxY()) ImGui::SetScrollHereY(1.0f);
+            ImGui::EndTable();
         }
-        if (alarmsAutoScroll_ && ImGui::GetScrollY() >= ImGui::GetScrollMaxY()) ImGui::SetScrollHereY(1.0f);
-        ImGui::EndTable();
+        ImGui::EndTabItem();
     }
-    ImGui::EndTabItem();
+
+    // SCTE 35 cue messages (ad breaks, program boundaries).
+    const std::string cuesTab = std::format("SCTE-35 ({})###cues", cues_.size());
+    if (ImGui::BeginTabItem(cuesTab.c_str())) {
+        if (cues_.empty())
+            ImGui::TextDisabled(snap_.cueCount ? "Only splice_null heartbeats so far (%llu)."
+                                               : "No SCTE 35 messages (PIDs with stream_type 0x86).",
+                                static_cast<unsigned long long>(snap_.cueCount));
+        else if (ImGui::BeginTable("cues", 5, flags)) {
+            ImGui::TableSetupScrollFreeze(0, 1);
+            ImGui::TableSetupColumn("Stream time", ImGuiTableColumnFlags_WidthFixed, width("00:00:00.000"));
+            ImGui::TableSetupColumn("PID", ImGuiTableColumnFlags_WidthFixed, width("0x0000"));
+            ImGui::TableSetupColumn("", ImGuiTableColumnFlags_WidthFixed, width("signal"));
+            ImGui::TableSetupColumn("Pre-roll", ImGuiTableColumnFlags_WidthFixed, width("Pre-roll"));
+            ImGui::TableSetupColumn("Message", ImGuiTableColumnFlags_WidthStretch);
+            ImGui::TableHeadersRow();
+            ImGuiListClipper clipper;
+            clipper.Begin(static_cast<int>(cues_.size()));
+            while (clipper.Step()) {
+                for (int i = clipper.DisplayStart; i < clipper.DisplayEnd; ++i) {
+                    const auto& c = cues_[static_cast<std::size_t>(i)];
+                    ImGui::TableNextRow();
+                    ImGui::TableNextColumn();
+                    ImGui::TextUnformatted(formatTime(c.time).c_str());
+                    ImGui::TableNextColumn();
+                    ImGui::TextUnformatted(pidText(c.pid).c_str());
+                    ImGui::TableNextColumn();
+                    if (!c.info)
+                        ImGui::TextColored(kRed, "bad");
+                    else if (c.info->commandType == 0x05 && c.info->eventId && !c.info->cancel)
+                        ImGui::TextColored(c.info->outOfNetwork ? kAmber : kGreen, c.info->outOfNetwork ? "OUT" : "IN");
+                    else
+                        ImGui::TextDisabled("%s", c.info->commandType == 0x06 ? "signal" : c.info->cancel ? "cancel" : "");
+                    ImGui::TableNextColumn();
+                    if (c.preRoll) ImGui::Text("%.1f s", *c.preRoll);
+                    ImGui::TableNextColumn();
+                    ImGui::TextUnformatted(c.summary.c_str());
+                }
+            }
+            if (alarmsAutoScroll_ && ImGui::GetScrollY() >= ImGui::GetScrollMaxY()) ImGui::SetScrollHereY(1.0f);
+            ImGui::EndTable();
+        }
+        ImGui::EndTabItem();
+    }
     ImGui::EndTabBar();
     ImGui::End();
 }

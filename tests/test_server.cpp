@@ -215,6 +215,7 @@ TEST_CASE("server: audio meters while someone watches")
     c.source = std::string(VIDALIZER_TEST_DATA) + "/audio_4codecs.ts"; // MP2, AAC, AC-3, E-AC-3 sine tones
     c.realtime = true;
     c.autostart = false;
+    c.content = false; // else the content checks meter every PID anyway
     const auto id = probes.add(c);
     REQUIRE(id);
     CHECK(probes.snapshot(*id)->at("audio")["pids"].empty()); // nobody watching
@@ -246,6 +247,41 @@ TEST_CASE("server: audio meters while someone watches")
     watch.reset(); // the last watcher: decoders stop, levels go
     CHECK(probes.snapshot(*id)->at("audio")["pids"].empty());
     CHECK_FALSE(probes.watchAudio("99"));
+}
+
+TEST_CASE("server: content checks meter every audio PID without a watcher, with loudness")
+{
+    server::ProbeManager probes;
+    server::ProbeConfig c;
+    c.source = std::string(VIDALIZER_TEST_DATA) + "/audio_4codecs.ts";
+    c.realtime = true;
+    const auto id = probes.add(c);
+    REQUIRE(id);
+    server::Json last;
+    const bool measured = waitFor([&] {
+        last = *probes.snapshot(*id);
+        if (last["audio"]["pids"].size() != 4) return false;
+        for (const auto& p : last["audio"]["pids"])
+            if (!p["loudness"]["momentary"].is_number()) return false;
+        return true;
+    }, 10s);
+    REQUIRE_MESSAGE(measured, last["audio"].dump());
+    CHECK(last["content"]["active"] == true);
+    CHECK(last["content"]["options"]["loudnessTarget"] == -23.0);
+    CHECK(last["audio"]["watchers"] == 0);
+    for (const auto& p : last["audio"]["pids"]) CHECK(p["loudness"]["momentary"].get<double>() > -30.0);
+
+    // Off, or a file read at full speed: not checked, and the snapshot says why.
+    const server::Json off = {{"content", false}};
+    REQUIRE(probes.start(*id, nullptr, &off));
+    CHECK(probes.snapshot(*id)->at("content")["note"] == "off");
+    const server::Json fast = {{"content", true}, {"realtime", false}};
+    REQUIRE(probes.start(*id, nullptr, &fast));
+    CHECK(probes.snapshot(*id)->at("content")["note"] == "the file isn't read in real time");
+    const auto report = probes.report(*id, "tr101290");
+    REQUIRE(report);
+    CHECK(report->find("Content checks") != std::string::npos);
+    CHECK(report->find("Not checked: the file isn't read in real time.") != std::string::npos);
 }
 
 TEST_CASE("server: a restart can change settings (not the source)")

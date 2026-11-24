@@ -9,8 +9,9 @@
 namespace vid::core {
 
 // ETSI TR 101 290 indicators: Priority 1, 2 and 3 (3.3, 3.9 and 3.10, which need a
-// T-STD buffer model, are not implemented), and PES checks that aren't part of
-// TR 101 290 ("priority" 4).
+// T-STD buffer model, are not implemented), PES checks that aren't part of
+// TR 101 290 ("priority" 4), and content checks on the decoded pictures and sound
+// ("priority" 5; reported from outside the analyzer, see Analyzer::raiseContent).
 enum class Indicator : std::uint8_t {
     TsSyncLoss,            // 1.1
     SyncByteError,         // 1.2
@@ -39,6 +40,11 @@ enum class Indicator : std::uint8_t {
     PesLengthError,        // PES.1 (not TR 101 290)
     PesStartError,         // PES.2 (not TR 101 290)
     PtsDtsError,           // PES.3 (not TR 101 290)
+    BlackPicture,          // C.1 (content)
+    FrozenPicture,         // C.2 (content)
+    AudioSilence,          // C.3 (content)
+    LoudnessError,         // C.4 (content)
+    CaptionsMissing,       // C.5 (content)
     Count
 };
 
@@ -47,7 +53,7 @@ inline constexpr std::size_t kIndicatorCount = static_cast<std::size_t>(Indicato
 struct IndicatorInfo {
     const char* id;   // "1.1"
     const char* name; // "TS_sync_loss"
-    int priority; // 1-3, or kPesChecks
+    int priority; // 1-3, kPesChecks or kContentChecks
 };
 
 inline constexpr std::array<IndicatorInfo, kIndicatorCount> kIndicatorInfo{{
@@ -78,8 +84,14 @@ inline constexpr std::array<IndicatorInfo, kIndicatorCount> kIndicatorInfo{{
     {"PES.1", "PES_packet_length_error", 4},
     {"PES.2", "PES_start_code_error", 4},
     {"PES.3", "PTS_DTS_order_error", 4},
+    {"C.1", "Black_picture", 5},
+    {"C.2", "Frozen_picture", 5},
+    {"C.3", "Audio_silence", 5},
+    {"C.4", "Loudness_error", 5},
+    {"C.5", "Captions_missing", 5},
 }};
-inline constexpr int kPesChecks = 4; // the "priority" of the PES checks
+inline constexpr int kPesChecks = 4;     // the "priority" of the PES checks
+inline constexpr int kContentChecks = 5; // ... and of the content checks
 
 inline const IndicatorInfo& info(Indicator i) { return kIndicatorInfo[static_cast<std::size_t>(i)]; }
 

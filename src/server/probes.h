@@ -32,6 +32,8 @@ struct ProbeConfig {
     core::Priority3Mode priority3 = core::Priority3Mode::Auto;
     bool capture = false;   // TS clips around Priority 1/2 alarms
     std::string captureDir; // default: <captures>/<probe name>
+    bool content = true;    // content checks (C.1-C.5) on real-time inputs: decodes every stream
+    double loudnessTarget = -23.0; // C.4, LUFS
     bool autostart = true;  // start when added
 };
 
@@ -50,7 +52,7 @@ std::optional<ProbeConfig> probeConfigFromJson(const Json& j, std::string* error
 bool applyProbeChanges(ProbeConfig& c, const Json& changes, std::string* error);
 
 // The event kinds a probe buffers.
-enum class EventKind { Alarms, Errors, Bitrates, Clips };
+enum class EventKind { Alarms, Errors, Bitrates, Clips, Cues };
 std::optional<EventKind> eventKindFromName(std::string_view name); // "alarms", "errors", ...
 
 class ProbeManager {
@@ -60,6 +62,7 @@ public:
     static constexpr std::size_t kMaxErrors = 20000;
     static constexpr std::size_t kMaxBitrates = 3600; // an hour of 1 s samples
     static constexpr std::size_t kMaxClips = 200;
+    static constexpr std::size_t kMaxCues = 1000; // SCTE 35 messages (splice_null heartbeats aren't kept)
 
     // What one pump produced, for push to WebSocket clients.
     struct PumpResult {
@@ -79,7 +82,8 @@ public:
     bool remove(const std::string& id);
     // (Re)starts with fresh counters; false if there's no such probe, `changes` are
     // invalid, or it failed to start. `changes` (optional): settings for this and later
-    // runs: "realtime", "priority3", "capture", "captureDir", "name" (not the source).
+    // runs: "realtime", "priority3", "capture", "captureDir", "content", "loudnessTarget",
+    // "name" (not the source).
     bool start(const std::string& id, std::string* error = nullptr, const Json* changes = nullptr);
     bool stop(const std::string& id);
 
@@ -87,6 +91,7 @@ public:
     std::optional<Json> summary(const std::string& id) const;
     std::optional<Json> snapshot(const std::string& id) const;
     // Buffered events with seq > since, at most `limit`: {"run", "events": [...], "next"}.
+    // Kinds: alarms, errors, bitrates, clips, cues (SCTE 35).
     std::optional<Json> events(const std::string& id, EventKind kind, std::uint64_t since, std::size_t limit) const;
     std::vector<std::string> ids() const;
     // A plain-text report of the probe as it is now (server/report.h), and a file name for it.
@@ -163,7 +168,7 @@ private:
         std::string startError;
         std::uint64_t run = 0;    // starts so far: clients reset their views when it changes
         std::int64_t startedAt = 0; // wall clock of the latest start, ms since 1970
-        Buffer alarms, errors, bitrates, clips;
+        Buffer alarms, errors, bitrates, clips, cues;
         ~Probe(); // closes the video before the session goes
         Buffer& buffer(EventKind k);
         const Buffer& buffer(EventKind k) const;
@@ -172,8 +177,8 @@ private:
     std::shared_ptr<Probe> find(const std::string& id) const;
     bool startProbe(Probe& p, std::string* error);
     static Json summaryOf(const Probe& p);
-    static Json videoJson(const VideoWatch::Video& v);
-    static Json audioJson(const AudioWatch::Audio& a);
+    static Json videoJson(const VideoWatch::Video& v, const app::Snapshot& snap);
+    static Json audioJson(const AudioWatch::Audio& a, const app::Snapshot& snap);
 
     mutable std::mutex mutex_; // guards probes_, nextId_, listener_
     std::map<std::uint64_t, std::shared_ptr<Probe>> probes_; // by id (ids are decimal numbers in the API)

@@ -56,7 +56,7 @@ bool Session::startFile(const std::filesystem::path& path, const core::FileRunOp
     } else if (ao.clock == core::ClockSource::PacketRate) {
         timeBase = std::format("given rate: {:.0f} packets/s", ao.packetRate);
     }
-    prepare(utf8(path), input->size(), ao);
+    prepare(utf8(path), input->size(), ao, options.realtime);
     {
         std::lock_guard lock(mutex_);
         timeBase_ = timeBase;
@@ -79,7 +79,7 @@ bool Session::startUdp(const core::UdpEndpoint& endpoint, core::AnalyzerOptions 
         return false;
     }
     analyzerOptions.clock = core::ClockSource::Arrival; // live input: time is when packets arrive
-    prepare(core::toUrl(endpoint), 0, analyzerOptions);
+    prepare(core::toUrl(endpoint), 0, analyzerOptions, true);
     {
         std::lock_guard lock(mutex_);
         timeBase_ = "packet arrival time";
@@ -107,7 +107,7 @@ bool Session::startSrt(const core::SrtEndpoint& endpoint, core::AnalyzerOptions 
         return false;
     }
     analyzerOptions.clock = core::ClockSource::Arrival;
-    prepare(core::toUrl(endpoint), 0, analyzerOptions);
+    prepare(core::toUrl(endpoint), 0, analyzerOptions, true);
     {
         std::lock_guard lock(mutex_);
         timeBase_ = "packet arrival time";
@@ -128,9 +128,22 @@ bool Session::startSrt(const core::SrtEndpoint& endpoint, core::AnalyzerOptions 
     return true;
 }
 
-void Session::prepare(std::string source, std::uint64_t sourceSize, const core::AnalyzerOptions& analyzerOptions)
+void Session::prepare(std::string source, std::uint64_t sourceSize, const core::AnalyzerOptions& analyzerOptions,
+                      bool realtime)
 {
+    // The previous run's decoders stop outside the lock (they join threads).
+    std::unique_ptr<video::ContentMonitor> oldContent;
     std::lock_guard lock(mutex_);
+    oldContent = std::move(content_);
+    if (!contentOptions_)
+        contentNote_ = "off";
+    else if (!realtime)
+        contentNote_ = "the file isn't read in real time";
+    else {
+        contentNote_.clear();
+        content_ = std::make_unique<video::ContentMonitor>(*contentOptions_);
+    }
+    contentPsiVersion_ = ~0ull;
     analyzer_ = std::make_unique<core::Analyzer>(analyzerOptions);
     capture_.reset();
     if (captureOptions_) {
@@ -151,8 +164,21 @@ void Session::prepare(std::string source, std::uint64_t sourceSize, const core::
         pendingErrors_.push_back(e); // mutex_ held: called from feed()/advance()
         if (pendingErrors_.size() > kMaxPendingErrors) pendingErrors_.pop_front();
     });
+    analyzer_->setCueCallback([this](const core::CueEvent& e) {
+        pendingCues_.push_back(e); // mutex_ held: called from feed()
+        if (pendingCues_.size() > core::Analyzer::kMaxCues) pendingCues_.pop_front();
+    });
     analyzer_->setPacketCallback([this](std::span<const std::uint8_t> packet, core::Pid pid, core::Time t) {
         if (capture_) capture_->onPacket(packet, pid, t);
+        if (content_) {
+            // Decoders start as soon as the PMTs name the streams: a key frame in the
+            // same chunk as the PMT would otherwise go by before them.
+            if (contentPsiVersion_ != analyzer_->psiVersion()) {
+                content_->setStreams(video::contentStreams(analyzer_->programs()));
+                contentPsiVersion_ = analyzer_->psiVersion();
+            }
+            content_->pushPacket(packet, pid);
+        }
         if (tap_) tap_(packet, pid, streamTypeOf(pid), t);
     });
     source_ = std::move(source);
@@ -163,6 +189,7 @@ void Session::prepare(std::string source, std::uint64_t sourceSize, const core::
     pendingAlarms_.clear();
     pendingSamples_.clear();
     pendingClips_.clear();
+    pendingCues_.clear();
     pendingErrors_.clear();
     streamTypesVersion_ = ~0ull; // a new analyzer starts its PSI version over
     nextSample_ = kSampleInterval;
@@ -190,6 +217,7 @@ void Session::runFile(std::unique_ptr<core::FileInput> input, core::FileRunOptio
     if (!stop_.load()) { // read to the end
         std::lock_guard lock(mutex_);
         analyzer_->endOfInput();
+        if (content_) content_->endOfStream();
     }
     finishCapture();
 
@@ -273,10 +301,42 @@ void Session::setPacketTap(PacketTap tap)
     tap_ = std::move(tap);
 }
 
+void Session::setContentChecks(std::optional<video::ContentOptions> options)
+{
+    std::lock_guard lock(mutex_);
+    contentOptions_ = options;
+}
+
+bool Session::contentActive() const
+{
+    std::lock_guard lock(mutex_);
+    return content_ != nullptr;
+}
+
+bool Session::contentPicture(std::optional<core::Pid> pid, video::Picture& out, std::uint64_t number, core::Pid* shown) const
+{
+    std::lock_guard lock(mutex_);
+    return content_ && content_->latestPicture(pid, out, number, shown);
+}
+
 void Session::afterFeed()
 {
     if (capture_) capture_->advance(analyzer_->now());
+    applyContent();
     sampleBitrates();
+}
+
+void Session::applyContent()
+{
+    if (!content_) return;
+    findings_.clear();
+    content_->takeFindings(findings_);
+    for (auto& f : findings_) {
+        if (f.raised)
+            analyzer_->raiseContent(f.indicator, f.pid, std::move(f.detail));
+        else
+            analyzer_->clearContent(f.indicator, f.pid);
+    }
 }
 
 void Session::finishCapture()
@@ -316,6 +376,8 @@ Snapshot Session::snapshot() const
         s.captureClips = capture_->clipCount();
         s.captureHeldOff = capture_->heldOff();
     }
+    if (content_) s.content = content_->status();
+    s.contentNote = contentNote_;
     if (!analyzer_) return s;
 
     const core::Analyzer& a = *analyzer_;
@@ -341,6 +403,7 @@ Snapshot Session::snapshot() const
     s.services = a.services();
     s.dvbNetwork = a.network();
     s.ipMacTables = a.ipMacTables();
+    s.cueCount = a.cueCount();
     return s;
 }
 
@@ -363,6 +426,13 @@ void Session::drainClips(std::vector<core::CaptureClip>& out)
     std::lock_guard lock(mutex_);
     out.insert(out.end(), std::make_move_iterator(pendingClips_.begin()), std::make_move_iterator(pendingClips_.end()));
     pendingClips_.clear();
+}
+
+void Session::drainCues(std::vector<core::CueEvent>& out)
+{
+    std::lock_guard lock(mutex_);
+    out.insert(out.end(), std::make_move_iterator(pendingCues_.begin()), std::make_move_iterator(pendingCues_.end()));
+    pendingCues_.clear();
 }
 
 void Session::drainBitrateSamples(std::vector<BitrateSample>& out)

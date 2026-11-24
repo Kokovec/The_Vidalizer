@@ -255,6 +255,51 @@ std::string streamReport(const ReportInput& in)
                             acc.is_number() ? std::format("within {:.0f} ns", acc.get<double>()) : "not measured (VBR or too few PCRs)"});
     }
     if (!pcr.rows.empty()) out += section("PCR") + pcr.render();
+
+    // Content checks: what the decoders see.
+    const Json& content = s.value("content", Json());
+    if (content.is_object() && content.value("active", false)) {
+        out += section("Content (decoded pictures and sound)");
+        Table v{{"PID", "Codec", "Size", "Pictures", "Mean luma", "Now", "Captions"}, {false, false, false, true, true, false, false}, {}};
+        const Json& shown = s.value("video", Json());
+        for (const auto& c : content.value("video", Json::array())) {
+            std::string now = c.value("black", false) ? std::format("black {:.1f} s", num(c, "blackFor"))
+                              : num(c, "stillFor") >= 1.0 ? std::format("unchanged {:.1f} s", num(c, "stillFor"))
+                                                          : "moving";
+            const Json& cc = c.value("captions", Json());
+            std::string captions = cc.value("cea608", false) && cc.value("cea708", false) ? "CEA-608/708"
+                                   : cc.value("cea608", false)                           ? "CEA-608"
+                                   : cc.value("cea708", false)                           ? "CEA-708"
+                                                                                         : "none";
+            if (c.contains("captionsAgo") && c["captionsAgo"].is_number() && num(c, "captionsAgo") >= 1.0)
+                captions += std::format(" (last {:.0f} s ago)", num(c, "captionsAgo"));
+            std::string codec, size;
+            if (shown.is_object() && shown.value("pid", Json()) == c["pid"]) {
+                codec = str(shown, "codec");
+                size = std::format("{}x{}", u64(shown, "width"), u64(shown, "height"));
+            }
+            v.rows.push_back({pidText(c["pid"]), codec, size, count(u64(c, "pictures")), std::format("{:.0f}", num(c, "luma")), now, captions});
+        }
+        if (!v.rows.empty()) out += v.render();
+        Table a{{"PID", "Coding", "Layout", "Measured", "Momentary", "Short-term", "Integrated", "Clipped"},
+                {false, false, false, true, true, true, true, true},
+                {}};
+        auto lufs = [](const Json& l, const char* key) {
+            const Json& x = l.value(key, Json());
+            return x.is_number() ? std::format("{:.1f} LUFS", x.get<double>()) : std::string("-");
+        };
+        const Json& audio = s.value("audio", Json());
+        for (const auto& c : audio.is_object() ? audio.value("pids", Json::array()) : Json::array()) {
+            const Json& l = c.value("loudness", Json::object());
+            a.rows.push_back({pidText(c["pid"]), str(c, "coding"), str(c, "layout"), std::format("{:.1f} s", num(c, "seconds")),
+                              lufs(l, "momentary"), lufs(l, "shortTerm"), lufs(l, "integrated"), count(u64(c, "clipped"))});
+        }
+        if (!a.rows.empty()) out += "\n" + a.render();
+        const Json& o = content.value("options", Json::object());
+        out += std::format("\nLoudness target {:.0f} LUFS +/- {:.0f} LU over {:.0f} s (C.4). Integrated loudness is gated\n"
+                           "(BS.1770-4) since the analysis started.\n",
+                           num(o, "loudnessTarget"), num(o, "loudnessTolerance"), num(o, "loudnessWindow"));
+    }
     return out;
 }
 
@@ -273,15 +318,19 @@ std::string trReport(const ReportInput& in)
         return p.contains("pcr") && p["pcr"]["accuracyNs"].is_number();
     });
 
-    const char* titles[] = {"Priority 1", "Priority 2", "Priority 3 (DVB SI)", "PES checks (not TR 101 290)"};
-    std::uint64_t totals[4] = {};
+    const char* titles[] = {"Priority 1", "Priority 2", "Priority 3 (DVB SI)", "PES checks (not TR 101 290)",
+                            "Content checks (decoded pictures and sound; not TR 101 290)"};
+    std::uint64_t totals[5] = {};
+    const Json& content = s.value("content", Json::object());
+    const bool contentOn = content.value("active", false);
     std::string body;
-    for (int pr = 1; pr <= 4; ++pr) {
+    for (int pr = 1; pr <= 5; ++pr) {
         body += section(titles[pr - 1]);
         if (pr == 3 && !p3)
             body += std::format("  Not checked: {} ({}{}).\n",
                                 str(s, "priority3") == "off" ? "Priority 3 is off" : "the stream isn't DVB", str(s, "siStandard"),
                                 str(s, "siEvidence").empty() ? "" : ", " + str(s, "siEvidence"));
+        if (pr == 5 && !contentOn) body += std::format("  Not checked: {}.\n", str(content, "note").empty() ? "off" : str(content, "note"));
         Table t{{"Id", "Indicator", "Errors", "Last error", "Status"}, {false, false, true, true, false}, {}};
         for (std::size_t i = 0; i < in.indicators.size(); ++i) {
             const Json& info = in.indicators[i];
@@ -292,6 +341,7 @@ std::string trReport(const ReportInput& in)
             totals[pr - 1] += n;
             std::string status = active.contains(id) ? "ALARM ACTIVE" : n ? "errors earlier" : "OK";
             if (pr == 3 && !p3 && !n) status = "not checked";
+            if (pr == 5 && !contentOn && !n) status = "not checked";
             if (id == "2.4" && !n && !pcrMeasured) status = anyPcr ? "not measured (VBR)" : "n/a (no PCR)";
             t.rows.push_back({id, str(info, "name"), count(n), last.is_number() ? streamTime(last.get<double>()) : "", status});
         }
@@ -303,6 +353,7 @@ std::string trReport(const ReportInput& in)
     out += field("Priority 2", count(totals[1]) + " errors");
     out += field("Priority 3", p3 ? count(totals[2]) + " errors" : "not checked");
     out += field("PES checks", count(totals[3]) + " errors");
+    out += field("Content checks", contentOn || totals[4] ? count(totals[4]) + " errors" : "not checked");
     out += field("Active alarms", std::to_string(activeList.size()));
     out += body;
 

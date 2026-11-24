@@ -167,6 +167,7 @@ add_library(vidalizer_core STATIC
   src/core/file_probe.cpp
   src/core/pcr_clock.cpp
   src/core/psi.cpp
+  src/core/scte35.cpp
   src/core/section.cpp
   src/core/si.cpp
   src/core/ts_framer.cpp
@@ -187,6 +188,7 @@ vid_warnings(vidalizer_core)
 add_library(vidalizer_video STATIC
   src/video/audio_decoder.cpp
   src/video/audio_meter.cpp
+  src/video/content.cpp
   src/video/ffmpeg_common.cpp
   src/video/jpeg_encoder.cpp
   src/video/video_decoder.cpp
@@ -204,7 +206,7 @@ add_library(vidalizer_app STATIC
   src/app/session.cpp
 )
 target_include_directories(vidalizer_app PUBLIC src)
-target_link_libraries(vidalizer_app PUBLIC vidalizer_core spdlog::spdlog)
+target_link_libraries(vidalizer_app PUBLIC vidalizer_core vidalizer_video spdlog::spdlog)
 target_compile_definitions(vidalizer_app PUBLIC
   VIDALIZER_VERSION="${PROJECT_VERSION}"
   VIDALIZER_BUILD_TYPE="$<CONFIG>"
@@ -313,6 +315,8 @@ if(VIDALIZER_BUILD_TESTS)
     tests/test_tr101290.cpp
     tests/test_udp.cpp
     tests/test_audio.cpp
+    tests/test_content.cpp
+    tests/test_scte35.cpp
     tests/test_video.cpp
   )
   vid_warnings(vidalizer_tests)

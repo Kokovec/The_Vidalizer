@@ -50,6 +50,24 @@ std::int64_t ptsDiff(std::int64_t a, std::int64_t b)
     return d;
 }
 
+// CEA-708 cc_data() triplets (cc_valid, cc_type, two bytes) from A/53 user data: which
+// kinds carry anything. CEA-608 pairs of 0x80 0x80 (odd-parity nulls) are padding.
+std::uint8_t captionKinds(const std::uint8_t* d, std::size_t size)
+{
+    std::uint8_t kinds = 0;
+    for (std::size_t i = 0; i + 2 < size; i += 3) {
+        if (!(d[i] & 0x04)) continue; // cc_valid
+        const int type = d[i] & 0x03;
+        const std::uint8_t a = d[i + 1] & 0x7F, b = d[i + 2] & 0x7F;
+        if (type < 2) {
+            if (a || b) kinds |= kCaptions608;
+        } else if (d[i + 1] || d[i + 2]) {
+            kinds |= kCaptions708;
+        }
+    }
+    return kinds;
+}
+
 void copyPlane(std::vector<std::uint8_t>& dst, const std::uint8_t* src, int srcPitch, int width, int height)
 {
     dst.resize(static_cast<std::size_t>(width) * static_cast<std::size_t>(height));
@@ -147,7 +165,7 @@ bool VideoDecoder::start(core::Pid pid, std::uint8_t streamType)
     }
     {
         std::lock_guard lock(mutex_);
-        request_ = Request{pid, codec};
+        request_ = Request{pid, codec, options_};
         clear_ = false;
         queue_.clear();
         resync_ = false;
@@ -155,6 +173,12 @@ bool VideoDecoder::start(core::Pid pid, std::uint8_t streamType)
     }
     wake_.notify_one();
     return true;
+}
+
+void VideoDecoder::setOptions(const DecodeOptions& options)
+{
+    std::lock_guard lock(mutex_);
+    options_ = options;
 }
 
 void VideoDecoder::stop()
@@ -247,6 +271,17 @@ bool VideoDecoder::takePicture(Picture& out, std::optional<std::int64_t> clock)
     return true;
 }
 
+bool VideoDecoder::takeOldest(Picture& out)
+{
+    std::lock_guard lock(pictureMutex_);
+    if (ready_.empty()) return false;
+    readyBytes_ -= pictureBytes(ready_.front());
+    recycle(std::move(out));
+    out = std::move(ready_.front());
+    ready_.pop_front();
+    return true;
+}
+
 DecoderStats VideoDecoder::stats() const
 {
     std::lock_guard lock(pictureMutex_);
@@ -286,7 +321,7 @@ void VideoDecoder::threadMain()
             clearReady();
             continue;
         }
-        if (request) configure(c, request->pid, request->codec);
+        if (request) configure(c, *request);
         if (c.codec == Codec::None) continue;
         if (resync) {
             ++c.stats.overflows;
@@ -298,8 +333,10 @@ void VideoDecoder::threadMain()
     c.close();
 }
 
-void VideoDecoder::configure(Codecs& c, core::Pid pid, Codec codec)
+void VideoDecoder::configure(Codecs& c, const Request& r)
 {
+    const core::Pid pid = r.pid;
+    const Codec codec = r.codec;
     c.close();
     c.stats = {};
     c.stats.codec = codec;
@@ -329,7 +366,9 @@ void VideoDecoder::configure(Codecs& c, core::Pid pid, Codec codec)
         stats_ = c.stats;
         return;
     }
-    c.ctx->thread_count = static_cast<int>(std::clamp(std::thread::hardware_concurrency(), 1u, 8u));
+    c.ctx->thread_count = r.options.threads > 0 ? r.options.threads
+                                                : static_cast<int>(std::clamp(std::thread::hardware_concurrency(), 1u, 8u));
+    if (r.options.skipNonReference) c.ctx->skip_frame = AVDISCARD_NONREF;
     c.ctx->thread_type = FF_THREAD_FRAME | FF_THREAD_SLICE;
     if (const int err = avcodec_open2(c.ctx, decoder, nullptr); err < 0) {
         coreLog()->error("Video: cannot open the {} decoder: {}", codecName(codec), errorText(err));
@@ -474,6 +513,8 @@ void VideoDecoder::receiveFrames(Codecs& c)
         pic.interlaced = (f->flags & AV_FRAME_FLAG_INTERLACED) != 0;
         pic.keyFrame = (f->flags & AV_FRAME_FLAG_KEY) != 0;
         pic.corrupt = (f->flags & AV_FRAME_FLAG_CORRUPT) != 0 || f->decode_error_flags != 0;
+        const AVFrameSideData* cc = av_frame_get_side_data(f, AV_FRAME_DATA_A53_CC);
+        pic.captions = cc ? captionKinds(cc->data, cc->size) : 0;
         // A picture without a PTS (a PES with several frames) follows the previous one.
         const std::int64_t pts = f->pts != AV_NOPTS_VALUE ? f->pts : f->best_effort_timestamp;
         if (c.ctx->framerate.num > 0 && c.ctx->framerate.den > 0)

@@ -24,6 +24,9 @@ enum class Codec : std::uint8_t { None, Mpeg1, Mpeg2, H264, Hevc };
 Codec codecForStreamType(std::uint8_t streamType);
 const char* codecName(Codec c);
 
+inline constexpr std::uint8_t kCaptions608 = 1; // CEA-608 (line 21) pairs, as carried in CEA-708 cc_data
+inline constexpr std::uint8_t kCaptions708 = 2; // CEA-708 DTVCC data
+
 // A decoded picture as 8-bit 4:2:0 planes (other formats are converted).
 struct Picture {
     int width = 0;
@@ -34,6 +37,7 @@ struct Picture {
     bool interlaced = false;
     bool keyFrame = false;
     bool corrupt = false;       // the decoder concealed errors in this picture
+    std::uint8_t captions = 0;  // closed captions carried with it: kCaptions608 | kCaptions708
     std::uint64_t number = 0;   // pictures decoded so far
     std::optional<std::int64_t> pts; // 90 kHz (33 bits); extrapolated when the stream gives none
     std::vector<std::uint8_t> y, u, v; // pitch = width, (width + 1) / 2
@@ -59,6 +63,12 @@ struct DecoderStats {
     std::string lastError;
 };
 
+// How a decoder decodes (applies from the next start()).
+struct DecodeOptions {
+    int threads = 0;               // 0: one per core, up to 8
+    bool skipNonReference = false; // skip pictures nothing refers to (most B pictures): less work, fewer pictures
+};
+
 class VideoDecoder {
 public:
     VideoDecoder();
@@ -69,6 +79,7 @@ public:
     // Starts decoding `pid` (resets everything). Returns false if the stream type
     // isn't a video type we decode.
     bool start(core::Pid pid, std::uint8_t streamType);
+    void setOptions(const DecodeOptions& options); // for the next start()
     void stop(); // stops decoding and forgets the picture
     std::optional<core::Pid> pid() const;
 
@@ -86,6 +97,9 @@ public:
     // more than 5 s from the clock, after a jump, is due at once); earlier ones are
     // skipped. `out`'s buffers are reused.
     bool takePicture(Picture& out, std::optional<std::int64_t> clock = std::nullopt);
+    // Moves the oldest decoded picture into `out` (every picture in turn, none
+    // skipped, for analysis); false if none is waiting. `out`'s buffers are reused.
+    bool takeOldest(Picture& out);
     DecoderStats stats() const;
 
     static constexpr std::size_t kMaxQueueBytes = 32u << 20;
@@ -96,7 +110,8 @@ public:
 private:
     struct Codecs; // FFmpeg state, decoder thread only
     void threadMain();
-    void configure(Codecs& c, core::Pid pid, Codec codec);
+    struct Request;
+    void configure(Codecs& c, const Request& r);
     void processPacket(Codecs& c, const std::uint8_t* packet);
     void processPes(Codecs& c);
     void decode(Codecs& c, const std::uint8_t* data, std::size_t size, std::optional<std::int64_t> pts,
@@ -116,7 +131,9 @@ private:
     struct Request {
         core::Pid pid;
         Codec codec;
+        DecodeOptions options;
     };
+    DecodeOptions options_; // mutex_
     std::optional<Request> request_; // configure (or nullopt with clear_ = stop)
     bool clear_ = false;
     std::uint64_t generation_ = 0;

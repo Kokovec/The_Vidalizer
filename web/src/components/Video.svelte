@@ -51,6 +51,20 @@
   }
 
   const v = $derived(s.video);
+  // What the content checks see on the PID shown (while they run).
+  const seen = $derived(s.content?.video?.find((c) => c.pid === v?.pid));
+  const seenState = $derived(
+    !seen
+      ? { text: '', cls: '' }
+      : seen.black
+        ? { text: `black ${seen.blackFor.toFixed(1)} s`, cls: 'red' }
+        : seen.stillFor >= 1
+          ? { text: `unchanged ${seen.stillFor.toFixed(0)} s`, cls: seen.stillFor >= (s.content.options?.freezeSeconds ?? 5) ? 'red' : 'amber' }
+          : { text: 'moving', cls: '' },
+  );
+  const captionText = $derived(
+    seen ? [seen.captions.cea608 ? 'CEA-608' : '', seen.captions.cea708 ? 'CEA-708' : ''].filter(Boolean).join('/') : '',
+  );
 
   // The meters of the program being shown: the audio PIDs of the program(s) holding the
   // video PID being decoded (or chosen).
@@ -92,6 +106,14 @@
       {#if v?.pid != null}
         {v.codec} {v.width}×{v.height}{v.interlaced ? ' interlaced' : ''}, {v.profile} — decoding {v.fps?.toFixed(1)} fps,
         {formatCount(v.frames ?? 0)} pictures{#if v.corruptFrames}, <span class="red">{formatCount(v.corruptFrames)} with concealed errors</span>{/if}{#if v.decodeErrors}, <span class="amber">{formatCount(v.decodeErrors)} decode errors</span>{/if}
+        {#if seen}
+          —
+          <span class={seenState.cls}>{seenState.text}</span>,
+          {#if captionText}
+            captions {captionText}{#if seen.captionsAgo != null && seen.captionsAgo >= 2}
+              <span class="amber"> (none for {seen.captionsAgo.toFixed(0)} s)</span>{/if}
+          {:else}no captions{/if}
+        {/if}
       {:else if videoStreams.length === 0}
         No video stream in the PMTs{s.programs.length ? '' : ' (none received yet)'}.
       {:else}
@@ -117,6 +139,7 @@
   </div>
   <div class="dim small">
     Pictures are decoded on the server and sent as JPEG; the meters show the program's audio levels (no sound).
+    {#if s.content?.active}The content checks decode every stream; this shows their pictures (reference frames only).{/if}
     {#if s.state !== 'Running'}The analysis has {s.state.toLowerCase()}: this is its last picture.{/if}
   </div>
 </div>

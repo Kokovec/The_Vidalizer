@@ -10,6 +10,7 @@
   // (files only) and capture.
   let restartRealtime = $state<Record<string, boolean>>({});
   let restartCapture = $state<Record<string, boolean>>({});
+  let restartContent = $state<Record<string, boolean>>({});
 
   // Remove asks again in the page (click twice within 3 s): the browser's confirm()
   // can be switched off for a page ("don't show more dialogs"), and then answers
@@ -86,10 +87,12 @@
               e.stopPropagation();
               const capture = restartCapture[p.id] ?? p.config.capture;
               const realtime = restartRealtime[p.id] ?? p.config.realtime;
+              const content = restartContent[p.id] ?? p.config.content;
               act(async () => {
-                await store.startProbe(p.id, isFile(p) ? { realtime, capture } : { capture });
+                await store.startProbe(p.id, isFile(p) ? { realtime, capture, content } : { capture, content });
                 delete restartCapture[p.id]; // now the probe's own settings
                 delete restartRealtime[p.id];
+                delete restartContent[p.id];
               });
             }}
           >
@@ -126,7 +129,17 @@
               onchange={(e) => (restartCapture[p.id] = e.currentTarget.checked)}
             /> capture clips
           </label>
-          {#if (restartCapture[p.id] ?? p.config.capture) !== p.config.capture || (isFile(p) && (restartRealtime[p.id] ?? p.config.realtime) !== p.config.realtime)}
+          <label
+            title="Content checks: black and frozen pictures, silence, loudness, captions that stop. Decodes every video and audio stream; real-time inputs only"
+          >
+            <input
+              type="checkbox"
+              checked={restartContent[p.id] ?? p.config.content}
+              onclick={(e) => e.stopPropagation()}
+              onchange={(e) => (restartContent[p.id] = e.currentTarget.checked)}
+            /> check content
+          </label>
+          {#if (restartCapture[p.id] ?? p.config.capture) !== p.config.capture || (restartContent[p.id] ?? p.config.content) !== p.config.content || (isFile(p) && (restartRealtime[p.id] ?? p.config.realtime) !== p.config.realtime)}
             <span class="amber">changed: press {p.state === 'Running' ? 'Restart' : 'Start'}</span>
           {/if}
         </div>

@@ -7,6 +7,7 @@
 #include "core/file_input.h"
 #include "core/srt_input.h"
 #include "core/udp_input.h"
+#include "video/content.h"
 
 #include <array>
 #include <atomic>
@@ -63,6 +64,11 @@ struct Snapshot {
     bool captureRecording = false; // a clip is being recorded now
     std::size_t captureClips = 0;
     std::uint64_t captureHeldOff = 0; // repeats of an alarm captured less than the hold-off ago
+
+    // Content checks (black, frozen, silence, loudness, captions): set while they run.
+    std::optional<video::ContentStatus> content;
+    std::uint64_t cueCount = 0; // SCTE 35 messages received
+    std::string contentNote; // why they don't run ("off", "the file isn't read in real time")
 };
 
 // One bitrate sample, taken once per second of stream time.
@@ -100,6 +106,16 @@ public:
 
     // Error capture for the next analysis started (nullopt = off).
     void setCapture(std::optional<core::CaptureOptions> options);
+    // Content checks for the next analysis started (nullopt = off). They decode every
+    // video and audio stream, so they run only on real-time inputs (network, or a
+    // file paced at its rate): a file read at full speed outruns the decoders.
+    void setContentChecks(std::optional<video::ContentOptions> options);
+    // Whether this run's content checks are running (decoding every stream).
+    bool contentActive() const;
+    // The newest picture the content checks analysed on `pid` (nullopt: the first video
+    // stream), if newer than `number`; `shown` gets its PID.
+    bool contentPicture(std::optional<core::Pid> pid, video::Picture& out, std::uint64_t number,
+                        core::Pid* shown = nullptr) const;
     // Takes effect immediately, also during an analysis. Keep it quick.
     void setPacketTap(PacketTap tap);
 
@@ -114,15 +130,18 @@ public:
     static constexpr std::size_t kMaxPendingErrors = 100000;
     void drainBitrateSamples(std::vector<BitrateSample>& out);
     void drainClips(std::vector<core::CaptureClip>& out);
+    void drainCues(std::vector<core::CueEvent>& out); // SCTE 35 messages
 
 private:
-    void prepare(std::string source, std::uint64_t sourceSize, const core::AnalyzerOptions& analyzerOptions);
+    void prepare(std::string source, std::uint64_t sourceSize, const core::AnalyzerOptions& analyzerOptions,
+                 bool realtime);
     void runFile(std::unique_ptr<core::FileInput> input, core::FileRunOptions options);
     void runUdp(std::unique_ptr<core::UdpInput> input);
     void runSrt(std::unique_ptr<core::SrtInput> input);
     void afterFeed();      // caller holds mutex_: capture timing, bitrate samples
     void sampleBitrates(); // caller holds mutex_
     void finishCapture();
+    void applyContent(); // caller holds mutex_: streams to decode, findings into the analyzer
     std::uint8_t streamTypeOf(core::Pid pid); // caller holds mutex_; from the current PMTs
 
     mutable std::mutex mutex_; // guards everything below except state_/stop_
@@ -139,6 +158,12 @@ private:
     std::optional<core::CaptureOptions> captureOptions_;
     std::unique_ptr<core::ErrorCapture> capture_;
     std::deque<core::CaptureClip> pendingClips_;
+    std::deque<core::CueEvent> pendingCues_;
+    std::optional<video::ContentOptions> contentOptions_;
+    std::unique_ptr<video::ContentMonitor> content_;
+    std::string contentNote_;
+    std::uint64_t contentPsiVersion_ = ~0ull;
+    std::vector<video::ContentFinding> findings_; // scratch
     PacketTap tap_;
     std::array<std::uint8_t, 8192> streamTypes_{}; // per PID, rebuilt when the PSI changes
     std::uint64_t streamTypesVersion_ = ~0ull;

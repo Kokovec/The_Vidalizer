@@ -378,6 +378,7 @@ void App::clearErrorRows()
 void App::resetHistories()
 {
     alarmHistory_.clear();
+    cues_.clear();
     clearErrorRows();
     errorFilter_ = -1;
     sampleTimes_.clear();
@@ -469,6 +470,7 @@ void App::startAnalysis()
     }
     suppressCaptureOnce_ = false;
     const bool capture = allowed;
+    session_.setContentChecks(contentChecks_ ? std::optional(video::ContentOptions{}) : std::nullopt);
     // The video starts over with the new input (stop the old input first: its
     // thread could otherwise restart the decoder). A re-run of the same source keeps
     // the chosen video PID; a new source goes back to Auto.
@@ -555,6 +557,12 @@ void App::pollSession()
     }
     updateAudio(); // first: the video is shown by the audio clock
     updateVideo();
+
+    std::vector<core::CueEvent> cues;
+    session_.drainCues(cues);
+    for (auto& c : cues)
+        if (!c.info || c.info->commandType != 0x00) cues_.push_back(std::move(c)); // splice_null: a heartbeat
+    while (cues_.size() > core::Analyzer::kMaxCues) cues_.pop_front();
 
     std::vector<core::CaptureClip> clips;
     session_.drainClips(clips);

@@ -210,6 +210,7 @@ Json toJson(const app::Snapshot& s)
               {"pids", std::move(pids)},
               {"programs", std::move(programs)},
               {"ipMacTables", std::move(ints)},
+              {"cueCount", s.cueCount},
               {"capture",
                {{"enabled", s.captureEnabled},
                 {"recording", s.captureRecording},
@@ -218,6 +219,65 @@ Json toJson(const app::Snapshot& s)
     j["network"] = s.network ? toJson(*s.network) : Json(nullptr);
     j["srt"] = s.srt ? toJson(*s.srt) : Json(nullptr);
     j["dvbNetwork"] = s.dvbNetwork ? toJson(*s.dvbNetwork) : Json(nullptr);
+    if (s.content) {
+        const auto& o = s.content->options;
+        Json video = Json::array();
+        for (const auto& v : s.content->video)
+            video.push_back({{"pid", v.pid},
+                             {"pictures", v.pictures},
+                             {"luma", v.luma},
+                             {"black", v.black},
+                             {"blackFor", v.blackFor},
+                             {"stillFor", v.stillFor},
+                             {"captions", {{"cea608", (v.captions & video::kCaptions608) != 0},
+                                           {"cea708", (v.captions & video::kCaptions708) != 0}}},
+                             {"captionsAgo", v.captionsAgo ? Json(*v.captionsAgo) : Json(nullptr)}});
+        j["content"] = {{"active", true},
+                        {"note", ""},
+                        {"options",
+                         {{"blackSeconds", o.blackSeconds},
+                          {"freezeSeconds", o.freezeSeconds},
+                          {"silenceSeconds", o.silenceSeconds},
+                          {"loudnessTarget", o.loudnessTarget},
+                          {"loudnessTolerance", o.loudnessTolerance},
+                          {"loudnessWindow", o.loudnessWindow},
+                          {"captionLossSeconds", o.captionLossSeconds}}},
+                        {"video", std::move(video)}};
+    } else {
+        j["content"] = {{"active", false}, {"note", s.contentNote}};
+    }
+    return j;
+}
+
+Json toJson(const core::CueEvent& c)
+{
+    Json j = {{"time", seconds(c.time)},
+              {"pid", c.pid},
+              {"summary", c.summary},
+              {"preRoll", c.preRoll ? Json(*c.preRoll) : Json(nullptr)}};
+    if (!c.info) {
+        j["command"] = "malformed";
+        return j;
+    }
+    const auto& s = *c.info;
+    j["command"] = core::spliceCommandName(s.commandType);
+    j["encrypted"] = s.encrypted;
+    if (s.eventId) {
+        j["eventId"] = *s.eventId;
+        j["cancel"] = s.cancel;
+        j["out"] = s.outOfNetwork;
+        j["immediate"] = s.immediate;
+    }
+    if (s.spliceTime) j["spliceTime"] = static_cast<double>(*s.spliceTime) / 90'000.0;
+    if (s.breakDuration) j["duration"] = static_cast<double>(*s.breakDuration) / 90'000.0;
+    Json segs = Json::array();
+    for (const auto& g : s.segmentations) {
+        Json x = {{"eventId", g.eventId}, {"cancel", g.cancel}, {"typeId", g.typeId}, {"type", core::segmentationTypeName(g.typeId)}};
+        if (g.duration) x["duration"] = static_cast<double>(*g.duration) / 90'000.0;
+        if (!g.upid.empty()) x["upid"] = g.upid;
+        segs.push_back(std::move(x));
+    }
+    if (!segs.empty()) j["segmentations"] = std::move(segs);
     return j;
 }
 

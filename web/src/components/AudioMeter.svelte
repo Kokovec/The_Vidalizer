@@ -26,6 +26,8 @@
   const silent = $derived(info.levels.length > 0 && info.levels.every((l) => l.silentFor >= kSilentAfter));
   const silentFor = $derived(Math.min(...info.levels.map((l) => l.silentFor)));
   const fmt = (db: number) => (db <= -120 ? '−∞' : db.toFixed(1));
+  const lufs = (v: number | null | undefined) => (v == null ? '—' : v.toFixed(1));
+  const loud = $derived(info.loudness);
 </script>
 
 <div class="meter" class:compact>
@@ -37,6 +39,13 @@
     <!-- One error is normal: the decoder joins mid-stream, before the first whole frame. -->
     {#if info.decodeErrors > 1}<span class="amber">{info.decodeErrors} decode errors</span>{/if}
     {#if info.seconds === 0}<span class="dim">waiting for audio…</span>{/if}
+    {#if loud && info.seconds > 0}
+      <span
+        class="loud mono"
+        title="Loudness (EBU R128 / ITU-R BS.1770-4), LUFS: momentary (400 ms), short-term (3 s), integrated (gated, since the analysis started). — means silence."
+        >{#if !compact}M {lufs(loud.momentary)} · {/if}S {lufs(loud.shortTerm)} · I {lufs(loud.integrated)} LUFS</span
+      >
+    {/if}
   </div>
   {#each info.levels as l, i (i)}
     <div class="row" title="peak {fmt(l.peak)} dBFS, RMS {fmt(l.rms)}, hold {fmt(l.hold)}{l.silentFor > 0 ? `, silent ${l.silentFor.toFixed(1)} s` : ''}">

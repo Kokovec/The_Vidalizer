@@ -8,6 +8,7 @@
 #include "core/file_probe.h"
 #include "core/srt_input.h"
 #include "core/udp_input.h"
+#include "video/content.h"
 
 #include <algorithm>
 #include <atomic>
@@ -16,9 +17,11 @@
 #include <cstdlib>
 #include <format>
 #include <filesystem>
+#include <memory>
 #include <optional>
 #include <string>
 #include <string_view>
+#include <thread>
 
 using namespace vid::core;
 
@@ -52,6 +55,10 @@ void usage()
               "                      while the stream carries DVB SI), on or off. --no-p3 = --p3 off\n"
               "    --capture DIR     on each alarm raised, save 2 s before to 2 s after as a .ts clip in DIR\n"
               "                      (from the last video key frame up to 8 s earlier, so the video plays)\n"
+              "    --content         content checks (C.1-C.5): black and frozen pictures, silence, loudness,\n"
+              "                      captions that stop. Decodes every video and audio stream; network inputs\n"
+              "                      and --realtime files only\n"
+              "    --loudness-target LUFS   C.4 target (default -23, EBU R128; ATSC A/85: -24)\n"
               "    --quiet           don't print alarms live while analyzing\n"
               "    --events N        after the report, list the first N individual errors (default 0)\n"
               "    --interfaces      list network interfaces and exit\n"
@@ -123,7 +130,38 @@ void printAlarm(const AlarmEvent& e)
     std::fflush(stdout);
 }
 
-void printReport(const Analyzer& a, std::size_t maxEvents, const std::string& timeBase)
+void printContent(const vid::video::ContentStatus& c)
+{
+    using namespace vid::video;
+    for (const auto& v : c.video) {
+        std::printf("  Video 0x%04X  %s %dx%d, %llu pictures analysed", v.pid, codecName(v.decoder.codec), v.decoder.width,
+                    v.decoder.height, static_cast<unsigned long long>(v.pictures));
+        if (v.pictures) std::printf(", last: mean luma %.0f%s", v.luma, v.black ? " (black)" : "");
+        if (v.captions)
+            std::printf(", captions %s", v.captions == (kCaptions608 | kCaptions708) ? "CEA-608/708"
+                                         : v.captions == kCaptions608                ? "CEA-608"
+                                                                                     : "CEA-708");
+        else
+            std::printf(", no captions");
+        std::puts("");
+    }
+    for (const auto& a : c.audio) {
+        const auto& l = a.levels;
+        std::printf("  Audio 0x%04X  %s", a.pid, audioCodingName(a.coding));
+        if (!a.decoder.layout.empty()) std::printf(" %s", a.decoder.layout.c_str());
+        if (a.decoder.sampleRate) std::printf(" %d Hz", a.decoder.sampleRate);
+        std::printf(", %.1f s measured", l.seconds);
+        if (l.integrated)
+            std::printf(", integrated %.1f LUFS", *l.integrated);
+        else if (l.seconds > 0)
+            std::printf(", silent (no loudness)");
+        if (l.clipped) std::printf(", %llu samples clipped", static_cast<unsigned long long>(l.clipped));
+        std::puts("");
+    }
+}
+
+void printReport(const Analyzer& a, std::size_t maxEvents, const std::string& timeBase,
+                 const vid::video::ContentStatus* content, const std::string& contentNote)
 {
     std::printf("Packet size   : %zu\n", a.packetSize());
     std::printf("Time base     : %s\n", timeBase.c_str());
@@ -214,7 +252,11 @@ void printReport(const Analyzer& a, std::size_t maxEvents, const std::string& ti
             std::puts(", accuracy not measured (variable bitrate)");
     }
 
-    for (int priority = 1; priority <= kPesChecks; ++priority) {
+    for (int priority = 1; priority <= kContentChecks; ++priority) {
+        if (priority == kContentChecks && !content) {
+            std::printf("\nContent checks: not run (%s)\n", contentNote.c_str());
+            continue;
+        }
         if (priority == 3 && a.options().priority3 == Priority3Mode::Off) {
             std::puts("\nTR 101 290 Priority 3: not checked (--p3 off)");
             continue;
@@ -229,6 +271,8 @@ void printReport(const Analyzer& a, std::size_t maxEvents, const std::string& ti
         }
         if (priority == kPesChecks)
             std::puts("\nPES checks (not TR 101 290)");
+        else if (priority == kContentChecks)
+            std::puts("\nContent checks (decoded pictures and sound; not TR 101 290)");
         else
             std::printf("\nTR 101 290 Priority %d%s\n", priority, priority == 3 ? " (DVB SI)" : "");
         for (std::size_t i = 0; i < kIndicatorCount; ++i) {
@@ -238,6 +282,15 @@ void printReport(const Analyzer& a, std::size_t maxEvents, const std::string& ti
             std::printf("  %-5s %-34s %8llu  %s\n", info(ind).id, info(ind).name,
                         static_cast<unsigned long long>(st.count), st.count ? "FAIL" : "ok");
         }
+        if (priority == kContentChecks) printContent(*content);
+    }
+
+    if (a.cueCount()) {
+        std::printf("\nSCTE 35: %llu cue messages", static_cast<unsigned long long>(a.cueCount()));
+        std::size_t heartbeats = 0;
+        for (const auto& c : a.cues()) heartbeats += c.info && c.info->commandType == 0x00;
+        if (heartbeats) std::printf(" (of the last %zu, %zu splice_null)", a.cues().size(), heartbeats);
+        std::puts("");
     }
 
     const auto active = a.activeAlarms();
@@ -275,6 +328,8 @@ int main(int argc, char** argv)
     const char* captureDir = nullptr;
     Priority3Mode p3 = Priority3Mode::Auto;
     std::optional<double> bitrate;
+    bool contentChecks = false;
+    vid::video::ContentOptions contentOptions;
     const char* path = nullptr;
     vid::logging::Options logOptions;
     logOptions.consoleLevel = spdlog::level::warn;
@@ -289,6 +344,10 @@ int main(int argc, char** argv)
             logOptions.file = argv[++i];
         } else if (arg == "--realtime") {
             runOptions.realtime = true;
+        } else if (arg == "--content") {
+            contentChecks = true;
+        } else if (arg == "--loudness-target" && i + 1 < argc) {
+            contentOptions.loudnessTarget = std::strtod(argv[++i], nullptr);
         } else if (arg == "--quiet") {
             quiet = true;
         } else if (arg == "--log" && i + 1 < argc) {
@@ -395,9 +454,48 @@ int main(int argc, char** argv)
                         if (es.pid == pid) return isVideoStreamType(es.streamType);
             return false;
         });
-        analyzer.setPacketCallback(
-            [&](std::span<const std::uint8_t> p, Pid pid, Time t) { capture->onPacket(p, pid, t); });
     }
+    // Content checks: decoders fed from the packet callback, findings applied after each chunk.
+    std::unique_ptr<vid::video::ContentMonitor> content;
+    std::string contentNote = "--content not given";
+    std::uint64_t contentPsi = ~0ull;
+    if (contentChecks && !network && !runOptions.realtime) {
+        contentNote = "files need --realtime: read at full speed they outrun the decoders";
+        std::fprintf(stderr, "--content: %s\n", contentNote.c_str());
+    } else if (contentChecks) {
+        content = std::make_unique<vid::video::ContentMonitor>(contentOptions);
+    }
+    if (capture || content) {
+        analyzer.setPacketCallback([&](std::span<const std::uint8_t> p, Pid pid, Time t) {
+            if (capture) capture->onPacket(p, pid, t);
+            if (!content) return;
+            if (contentPsi != analyzer.psiVersion()) {
+                content->setStreams(vid::video::contentStreams(analyzer.programs()));
+                contentPsi = analyzer.psiVersion();
+            }
+            content->pushPacket(p, pid);
+        });
+    }
+    std::vector<vid::video::ContentFinding> findings;
+    auto applyContent = [&] {
+        if (!content) return;
+        findings.clear();
+        content->takeFindings(findings);
+        for (auto& f : findings) {
+            if (f.raised)
+                analyzer.raiseContent(f.indicator, f.pid, std::move(f.detail));
+            else
+                analyzer.clearContent(f.indicator, f.pid);
+        }
+    };
+
+    analyzer.setCueCallback([&](const CueEvent& e) {
+        if (quiet || (e.info && e.info->commandType == 0x00)) return; // splice_null: a heartbeat
+        std::printf("%10.3f s  CUE   PID 0x%04X  %s", seconds(e.time), e.pid, e.summary.c_str());
+        if (e.preRoll) std::printf(" (in %.3f s)", *e.preRoll);
+        std::puts("");
+        std::fflush(stdout);
+    });
     analyzer.setAlarmCallback([&](const AlarmEvent& e) {
         if (!quiet) printAlarm(e);
         if (log.isOpen()) log.write(e);
@@ -422,11 +520,13 @@ int main(int argc, char** argv)
         input.run(
             [&](std::span<const std::uint8_t> ts, Time arrival, const SrtStats& stats) {
                 analyzer.feed(ts, arrival);
+                applyContent();
                 srtStats = stats;
                 checkDuration(arrival);
             },
             [&](Time now, const SrtStats& stats) {
                 analyzer.advance(now);
+                applyContent();
                 if (capture) capture->advance(now);
                 srtStats = stats;
                 checkDuration(now);
@@ -441,11 +541,13 @@ int main(int argc, char** argv)
         input.run(
             [&](std::span<const std::uint8_t> ts, Time arrival, const UdpStats& stats) {
                 analyzer.feed(ts, arrival);
+                applyContent();
                 netStats = stats;
                 checkDuration(arrival);
             },
             [&](Time now, const UdpStats& stats) {
                 analyzer.advance(now);
+                applyContent();
                 if (capture) capture->advance(now);
                 netStats = stats;
                 checkDuration(now);
@@ -455,9 +557,25 @@ int main(int argc, char** argv)
         FileInput input;
         if (!input.open(path, &error)) return 1; // already logged as an error
         if (!quiet) std::puts("Alarms:");
-        runFile(input, analyzer, runOptions, &g_stop);
-        if (!g_stop) analyzer.endOfInput(); // read to the end
+        runFile(
+            input,
+            [&](std::span<const std::uint8_t> chunk, Time arrival) {
+                analyzer.feed(chunk, arrival);
+                applyContent();
+                return analyzer.now();
+            },
+            runOptions, &g_stop);
+        if (!g_stop) {
+            analyzer.endOfInput(); // read to the end
+            if (content) {
+                content->endOfStream(); // the last pictures, then their findings
+                std::this_thread::sleep_for(std::chrono::milliseconds(300));
+                applyContent();
+            }
+        }
     }
+    std::optional<vid::video::ContentStatus> contentStatus;
+    if (content) contentStatus = content->status();
 
     if (capture) {
         capture->finish();
@@ -473,7 +591,7 @@ int main(int argc, char** argv)
     if (!quiet) std::puts("");
     if (netStats) printNetwork(*netStats);
     if (srtStats) printSrt(*srtStats);
-    printReport(analyzer, maxEvents, timeBase);
+    printReport(analyzer, maxEvents, timeBase, contentStatus ? &*contentStatus : nullptr, contentNote);
     vid::logging::shutdown();
     return 0;
 }

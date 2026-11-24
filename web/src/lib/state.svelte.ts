@@ -10,6 +10,7 @@ import { ErrorRuns, type ErrorRun } from './runs.ts';
 import type {
   AlarmEvent,
   CaptureClip,
+  CueEvent,
   ErrorEvent,
   EventsPage,
   IndicatorInfo,
@@ -19,12 +20,14 @@ import type {
 } from './types.ts';
 
 const kMaxAlarmHistory = 2000;
+const kMaxCues = 1000;
 
 interface Events {
   errors?: ErrorEvent[];
   alarms?: AlarmEvent[];
   bitrates?: BitrateSample[];
   clips?: CaptureClip[];
+  cues?: CueEvent[];
 }
 
 interface EventsMessage extends Events {
@@ -59,6 +62,7 @@ class Store {
   errorRows = $state.raw<ErrorRun[]>([]); // oldest first
   errorTotal = $state(0);
   clips = $state.raw<CaptureClip[]>([]); // oldest first
+  cues = $state.raw<CueEvent[]>([]); // oldest first
   // The bitrate history is mutated in place; bitrateVersion changes with it.
   readonly bitrates = new BitrateHistory();
   bitrateVersion = $state(0);
@@ -72,6 +76,7 @@ class Store {
   private lastAlarmSeq = 0;
   private lastBitrateSeq = 0;
   private lastClipSeq = 0;
+  private lastCueSeq = 0;
   private pending: EventsMessage[] | null = null; // queued while history loads
   private audioViews = 0; // panels showing audio meters (they ask the server to meter)
 
@@ -149,7 +154,13 @@ class Store {
   // Errors and alarms are merged in time order (an error before an alarm at the same
   // time), so a clear ends its run before later errors arrive. A whole history at once
   // would otherwise put every later error into the first run.
-  private apply({ errors = [], alarms = [], bitrates = [], clips = [] }: Events) {
+  private apply({ errors = [], alarms = [], bitrates = [], clips = [], cues = [] }: Events) {
+    const newCues = cues.filter((c) => c.seq > this.lastCueSeq);
+    if (newCues.length) {
+      this.lastCueSeq = newCues[newCues.length - 1].seq;
+      const all = this.cues.concat(newCues);
+      this.cues = all.length > kMaxCues ? all.slice(all.length - kMaxCues) : all;
+    }
     const newSamples = bitrates.filter((b) => b.seq > this.lastBitrateSeq);
     for (const b of newSamples) this.bitrates.add(b);
     if (newSamples.length) {
@@ -190,6 +201,8 @@ class Store {
     this.lastBitrateSeq = 0;
     this.lastClipSeq = 0;
     this.clips = [];
+    this.lastCueSeq = 0;
+    this.cues = [];
     this.bitrates.clear();
     this.bitrateVersion++;
     this.run = 0;
@@ -209,12 +222,13 @@ class Store {
     this.send({ subscribe: [id] });
     this.syncAudio();
     try {
-      const [snapshot, errors, alarms, bitrates, clips] = await Promise.all([
+      const [snapshot, errors, alarms, bitrates, clips, cues] = await Promise.all([
         api<Snapshot>(`/api/probes/${id}/snapshot`),
         api<EventsPage<ErrorEvent>>(`/api/probes/${id}/errors?since=0&limit=20000`),
         api<EventsPage<AlarmEvent>>(`/api/probes/${id}/alarms?since=0&limit=${kMaxAlarmHistory}`),
         api<EventsPage<BitrateSample>>(`/api/probes/${id}/bitrates?since=0&limit=3600`),
         api<EventsPage<CaptureClip>>(`/api/probes/${id}/clips?since=0&limit=200`),
+        api<EventsPage<CueEvent>>(`/api/probes/${id}/cues?since=0&limit=${kMaxCues}`),
       ]);
       if (this.selectedId !== id) return;
       this.run = snapshot.run;
@@ -225,6 +239,7 @@ class Store {
         alarms: current(alarms),
         bitrates: current(bitrates),
         clips: current(clips),
+        cues: current(cues),
       });
       const queued = this.pending ?? [];
       this.pending = null;

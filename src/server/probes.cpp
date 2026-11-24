@@ -85,6 +85,8 @@ Json toJson(const ProbeConfig& c)
             {"priority3", core::priority3ModeName(c.priority3)},
             {"capture", c.capture},
             {"captureDir", c.captureDir},
+            {"content", c.content},
+            {"loudnessTarget", c.loudnessTarget},
             {"autostart", c.autostart}};
 }
 
@@ -104,6 +106,8 @@ std::optional<ProbeConfig> probeConfigFromJson(const Json& j, std::string* error
         c.realtime = j.value("realtime", false);
         c.capture = j.value("capture", false);
         c.captureDir = j.value("captureDir", std::string());
+        c.content = j.value("content", true);
+        c.loudnessTarget = j.value("loudnessTarget", -23.0);
         c.autostart = j.value("autostart", true);
         if (j.contains("priority3")) {
             const auto p3 = priority3FromName(j["priority3"].get<std::string>());
@@ -139,6 +143,8 @@ bool applyProbeChanges(ProbeConfig& c, const Json& j, std::string* error)
         if (j.contains("realtime")) next.realtime = j["realtime"].get<bool>();
         if (j.contains("capture")) next.capture = j["capture"].get<bool>();
         if (j.contains("captureDir")) next.captureDir = cleanSource(j["captureDir"].get<std::string>());
+        if (j.contains("content")) next.content = j["content"].get<bool>();
+        if (j.contains("loudnessTarget")) next.loudnessTarget = j["loudnessTarget"].get<double>();
         if (j.contains("name") && !j["name"].get<std::string>().empty()) next.name = j["name"].get<std::string>();
         if (j.contains("priority3")) {
             const auto p3 = priority3FromName(j["priority3"].get<std::string>());
@@ -158,6 +164,7 @@ std::optional<EventKind> eventKindFromName(std::string_view name)
     if (name == "errors") return EventKind::Errors;
     if (name == "bitrates") return EventKind::Bitrates;
     if (name == "clips") return EventKind::Clips;
+    if (name == "cues") return EventKind::Cues;
     return std::nullopt;
 }
 
@@ -171,6 +178,11 @@ struct ProbeManager::VideoWatch::Video {
     std::atomic<int> viewers{0};
     std::atomic<int> wantedPid{-1}; // -1: the first video stream
     std::atomic<bool> drained{false}; // endOfStream() sent for the finished file
+    // The session's content checks decode every video stream: show their pictures
+    // instead of decoding again.
+    std::atomic<bool> fromContent{false};
+    std::atomic<int> contentPid{-1};          // the PID shown from them
+    std::atomic<std::uint64_t> contentNumber{0}; // the last picture taken from them
 
     std::mutex mutex; // guards the fields below
     std::condition_variable cv; // new picture, stop, close
@@ -184,7 +196,7 @@ struct ProbeManager::VideoWatch::Video {
     // Session worker thread, every packet.
     void tap(std::span<const std::uint8_t> packet, core::Pid pid, std::uint8_t streamType)
     {
-        if (viewers.load(std::memory_order_relaxed) == 0) return;
+        if (viewers.load(std::memory_order_relaxed) == 0 || fromContent.load(std::memory_order_relaxed)) return;
         if (!decoder.pid()) {
             const int want = wantedPid.load();
             const bool match = want < 0 ? video::codecForStreamType(streamType) != video::Codec::None
@@ -208,7 +220,10 @@ struct ProbeManager::VideoWatch::Video {
         options = o;
         options.fps = std::clamp(o.fps, 1, 30);
         const int want = o.pid ? static_cast<int>(*o.pid) : -1;
-        if (wantedPid.exchange(want) != want) decoder.stop(); // the tap restarts it on the wanted PID
+        if (wantedPid.exchange(want) != want) { // the tap restarts the decoder on the wanted PID
+            decoder.stop();
+            contentNumber = 0; // picture numbers are per PID
+        }
         if (!thread.joinable()) {
             const std::uint64_t gen = ++generation;
             thread = std::thread([this, gen] { encodeLoop(gen); });
@@ -247,7 +262,16 @@ struct ProbeManager::VideoWatch::Video {
             // A file read to its end: the decoder still holds a few pictures.
             if (session && session->state() == app::SessionState::Finished && decoder.pid() && !drained.exchange(true))
                 decoder.endOfStream();
-            if (!decoder.takePicture(picture)) continue;
+            if (fromContent) {
+                const int want = wantedPid.load();
+                const auto pid = want < 0 ? std::nullopt : std::optional<core::Pid>(static_cast<core::Pid>(want));
+                core::Pid shown = 0;
+                if (!session || !session->contentPicture(pid, picture, contentNumber.load(), &shown)) continue;
+                contentPid = shown;
+                contentNumber = picture.number;
+            } else if (!decoder.takePicture(picture)) {
+                continue;
+            }
             if (!encoder.encode(picture, o.maxWidth, o.quality, buffer)) continue;
             {
                 std::lock_guard lock(mutex);
@@ -263,6 +287,8 @@ struct ProbeManager::VideoWatch::Video {
     {
         decoder.stop();
         drained = false;
+        contentNumber = 0;
+        contentPid = -1;
         std::lock_guard lock(mutex);
         jpeg.clear();
     }
@@ -318,11 +344,22 @@ std::optional<std::vector<std::uint8_t>> ProbeManager::latestPicture(const std::
     return p->video->jpeg;
 }
 
-Json ProbeManager::videoJson(const VideoWatch::Video& v)
+Json ProbeManager::videoJson(const VideoWatch::Video& v, const app::Snapshot& snap)
 {
     // pid() is current at once; the stats are updated by the decoder thread, later.
-    const auto active = v.decoder.pid();
-    const video::DecoderStats s = v.decoder.stats();
+    std::optional<core::Pid> active = v.decoder.pid();
+    video::DecoderStats s = v.decoder.stats();
+    if (v.fromContent && snap.content) { // shown from the content checks' decoders
+        const int shown = v.contentPid.load();
+        active.reset();
+        for (const auto& c : snap.content->video)
+            if (static_cast<int>(c.pid) == shown || (shown < 0 && !active && v.wantedPid.load() < 0)) {
+                active = c.pid;
+                s = c.decoder;
+                if (static_cast<int>(c.pid) == shown) break;
+            }
+        if (v.viewers.load() == 0) active.reset(); // nobody watching: nothing shown
+    }
     Json j = {{"viewers", v.viewers.load()},
               {"wantedPid", v.wantedPid.load() < 0 ? Json(nullptr) : Json(v.wantedPid.load())},
               {"pid", active ? Json(*active) : Json(nullptr)}};
@@ -363,6 +400,7 @@ struct ProbeManager::AudioWatch::Audio {
     std::atomic<std::shared_ptr<const Table>> table{std::make_shared<const Table>()};
     const app::Session* session = nullptr; // guarded by mutex
     std::atomic<int> watchers{0};
+    std::atomic<bool> fromContent{false}; // the content checks meter every audio PID already
     std::mutex mutex; // the fields below
     std::condition_variable cv;
     bool closing = false;
@@ -372,7 +410,7 @@ struct ProbeManager::AudioWatch::Audio {
     // Session worker thread, every packet.
     void tap(std::span<const std::uint8_t> packet, core::Pid pid)
     {
-        if (watchers.load(std::memory_order_relaxed) == 0) return;
+        if (watchers.load(std::memory_order_relaxed) == 0 || fromContent.load(std::memory_order_relaxed)) return;
         const auto t = table.load();
         for (const auto& e : *t)
             if (e->pid == pid) {
@@ -478,9 +516,36 @@ std::unique_ptr<ProbeManager::AudioWatch> ProbeManager::watchAudio(const std::st
     return std::unique_ptr<AudioWatch>(new AudioWatch(p->audio));
 }
 
-Json ProbeManager::audioJson(const AudioWatch::Audio& a)
+namespace {
+Json audioPidJson(core::Pid pid, core::AudioCoding coding, const video::AudioStats& s, const video::AudioMeter::Reading& r)
+{
+    Json levels = Json::array();
+    for (const auto& c : r.channels)
+        levels.push_back({{"peak", c.peakDb}, {"rms", c.rmsDb}, {"hold", c.holdDb}, {"silentFor", c.silentFor}});
+    auto lufs = [](const std::optional<double>& v) { return v ? Json(*v) : Json(nullptr); };
+    return {{"pid", pid},
+            {"coding", core::audioCodingName(coding)},
+            {"sampleRate", s.sampleRate},
+            {"channels", s.channels},
+            {"layout", s.layout},
+            {"profile", s.profile},
+            {"bitrate", s.bitrate},
+            {"decodeErrors", s.decodeErrors},
+            {"clipped", r.clipped},
+            {"seconds", r.seconds},
+            {"levels", std::move(levels)},
+            {"loudness",
+             {{"momentary", lufs(r.momentary)}, {"shortTerm", lufs(r.shortTerm)}, {"integrated", lufs(r.integrated)}}}};
+}
+} // namespace
+
+Json ProbeManager::audioJson(const AudioWatch::Audio& a, const app::Snapshot& snap)
 {
     Json pids = Json::array();
+    if (a.fromContent && snap.content) { // the content checks meter every audio PID
+        for (const auto& c : snap.content->audio) pids.push_back(audioPidJson(c.pid, c.coding, c.decoder, c.levels));
+        return {{"watchers", a.watchers.load()}, {"pids", std::move(pids)}};
+    }
     for (const auto& e : *a.table.load()) {
         const video::AudioStats s = e->decoder.stats();
         video::AudioMeter::Reading r;
@@ -488,20 +553,7 @@ Json ProbeManager::audioJson(const AudioWatch::Audio& a)
             std::lock_guard lock(e->mutex);
             r = e->meter.read();
         }
-        Json levels = Json::array();
-        for (const auto& c : r.channels)
-            levels.push_back({{"peak", c.peakDb}, {"rms", c.rmsDb}, {"hold", c.holdDb}, {"silentFor", c.silentFor}});
-        pids.push_back({{"pid", e->pid},
-                        {"coding", core::audioCodingName(e->coding)},
-                        {"sampleRate", s.sampleRate},
-                        {"channels", s.channels},
-                        {"layout", s.layout},
-                        {"profile", s.profile},
-                        {"bitrate", s.bitrate},
-                        {"decodeErrors", s.decodeErrors},
-                        {"clipped", r.clipped},
-                        {"seconds", r.seconds},
-                        {"levels", std::move(levels)}});
+        pids.push_back(audioPidJson(e->pid, e->coding, s, r));
     }
     return {{"watchers", a.watchers.load()}, {"pids", std::move(pids)}};
 }
@@ -528,6 +580,7 @@ ProbeManager::Buffer& ProbeManager::Probe::buffer(EventKind k)
     case EventKind::Alarms: return alarms;
     case EventKind::Errors: return errors;
     case EventKind::Bitrates: return bitrates;
+    case EventKind::Cues: return cues;
     case EventKind::Clips: break;
     }
     return clips;
@@ -634,6 +687,13 @@ bool ProbeManager::startProbe(Probe& p, std::string* error)
     const ProbeConfig& c = p.config;
     core::AnalyzerOptions options;
     options.priority3 = c.priority3;
+    if (c.content) {
+        video::ContentOptions content;
+        content.loudnessTarget = c.loudnessTarget;
+        p.session.setContentChecks(content);
+    } else {
+        p.session.setContentChecks(std::nullopt);
+    }
 
     if (c.capture) {
         core::CaptureOptions capture;
@@ -660,6 +720,9 @@ bool ProbeManager::startProbe(Probe& p, std::string* error)
         p.errors.clear();
         p.bitrates.clear();
         p.clips.clear();
+        p.cues.clear();
+        std::vector<core::CueEvent> q;
+        p.session.drainCues(q);
         std::vector<core::AlarmEvent> a; // what the stopped run left queued
         std::vector<core::ErrorEvent> e;
         std::vector<app::BitrateSample> b;
@@ -681,6 +744,9 @@ bool ProbeManager::startProbe(Probe& p, std::string* error)
         run.realtime = c.realtime;
         ok = p.session.startFile(pathFromUtf8(c.source), run, options, &why);
     }
+    const bool content = ok && p.session.contentActive();
+    p.video->fromContent = content;
+    p.audio->fromContent = content;
     if (!ok) {
         std::lock_guard lock(p.mutex);
         p.startError = why;
@@ -699,7 +765,7 @@ Json ProbeManager::summaryOf(const Probe& p)
         const int pr = core::info(a.indicator).priority;
         if (worst == 0 || pr < worst) worst = pr;
     }
-    Json counts = Json::array({0, 0, 0, 0}); // errors per priority 1, 2, 3, PES
+    Json counts = Json::array({0, 0, 0, 0, 0}); // errors per priority 1, 2, 3, PES, content
     for (std::size_t i = 0; i < core::kIndicatorCount; ++i)
         counts[core::kIndicatorInfo[i].priority - 1] = counts[core::kIndicatorInfo[i].priority - 1].get<std::uint64_t>() + s.indicators[i].count;
 
@@ -743,12 +809,13 @@ std::optional<Json> ProbeManager::snapshot(const std::string& id) const
 {
     const auto p = find(id);
     if (!p) return std::nullopt;
-    Json j = toJson(p->session.snapshot());
+    const app::Snapshot s = p->session.snapshot();
+    Json j = toJson(s);
     std::lock_guard lock(p->mutex);
     j["id"] = p->id;
     j["run"] = p->run;
-    j["video"] = videoJson(*p->video);
-    j["audio"] = audioJson(*p->audio);
+    j["video"] = videoJson(*p->video, s);
+    j["audio"] = audioJson(*p->audio, s);
     return j;
 }
 
@@ -813,13 +880,16 @@ ProbeManager::PumpResult ProbeManager::pump()
         std::vector<core::ErrorEvent> errors;
         std::vector<app::BitrateSample> samples;
         std::vector<core::CaptureClip> clips;
+        std::vector<core::CueEvent> cues;
         std::lock_guard lock(p->mutex);
         // Errors before alarms, as the GUI does: a clear then always follows its errors.
         p->session.drainErrors(errors);
         p->session.drainAlarms(alarms);
         p->session.drainBitrateSamples(samples);
         p->session.drainClips(clips);
-        if (alarms.empty() && errors.empty() && samples.empty() && clips.empty()) continue;
+        p->session.drainCues(cues);
+        std::erase_if(cues, [](const core::CueEvent& c) { return c.info && c.info->commandType == 0x00; }); // heartbeats
+        if (alarms.empty() && errors.empty() && samples.empty() && clips.empty() && cues.empty()) continue;
 
         Json pushed = Json::object();
         auto add = [&](const char* name, Buffer& buffer, std::size_t max, const auto& items) {
@@ -837,6 +907,7 @@ ProbeManager::PumpResult ProbeManager::pump()
         add("alarms", p->alarms, kMaxAlarms, alarms);
         add("bitrates", p->bitrates, kMaxBitrates, samples);
         add("clips", p->clips, kMaxClips, clips);
+        add("cues", p->cues, kMaxCues, cues);
         pushed["run"] = p->run;
         result.events.emplace(p->id, std::move(pushed));
     }

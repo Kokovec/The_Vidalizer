@@ -11,14 +11,16 @@
   import Captures from './components/Captures.svelte';
   import Video from './components/Video.svelte';
   import Audio from './components/Audio.svelte';
+  import Cues from './components/Cues.svelte';
 
-  type Tab = 'alarms' | 'video' | 'audio' | 'pids' | 'bitrate' | 'captures';
+  type Tab = 'alarms' | 'video' | 'audio' | 'pids' | 'bitrate' | 'cues' | 'captures';
   const tabs: { id: Tab; label: string }[] = [
     { id: 'alarms', label: 'Alarms' },
     { id: 'video', label: 'Video' },
     { id: 'audio', label: 'Audio' },
     { id: 'pids', label: 'PIDs' },
     { id: 'bitrate', label: 'Bitrate' },
+    { id: 'cues', label: 'SCTE-35' },
     { id: 'captures', label: 'Captures' },
   ];
 
@@ -126,6 +128,8 @@
                   <span class="badge">{store.snapshot.activeAlarms.length}</span>
                 {:else if t.id === 'pids'}
                   <span class="count">{store.snapshot.pids.length}</span>
+                {:else if t.id === 'cues' && store.cues.length}
+                  <span class="count">{formatCount(store.cues.length)}</span>
                 {:else if t.id === 'captures' && store.clips.length}
                   <span class="count">{formatCount(store.clips.length)}</span>
                 {/if}
@@ -145,6 +149,8 @@
               <Pids snapshot={store.snapshot} />
             {:else if tab === 'bitrate'}
               <Bitrate snapshot={store.snapshot} />
+            {:else if tab === 'cues'}
+              <Cues snapshot={store.snapshot} />
             {:else}
               <Captures snapshot={store.snapshot} />
             {/if}

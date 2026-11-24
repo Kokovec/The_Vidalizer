@@ -145,6 +145,8 @@ private:
 
     // TR 101 290 Priority 3 (DVB SI) for the next analysis
     core::Priority3Mode priority3_ = core::Priority3Mode::Auto;
+    // Content checks (C.1-C.5) for the next analysis (real-time inputs only)
+    bool contentChecks_ = true;
 
     // Error capture
     bool captureEnabled_ = true;
@@ -202,6 +204,7 @@ private:
     // Alarm history (drained from the session)
     std::vector<core::AlarmEvent> alarmHistory_;
     bool alarmsAutoScroll_ = true;
+    std::deque<core::CueEvent> cues_; // SCTE 35, without splice_null heartbeats
     // Every error occurrence (drained from the session), as runs: errors of one
     // indicator + PID join one row until that alarm clears, so a steady fault (a
     // PCR every 70 ms: 14 errors/s) is one row, not thousands that push the rest out.

@@ -291,7 +291,7 @@ bool Analyzer::isSectionPid(Pid pid) const
 {
     return pid == kPatPid || pid == kCatPid || isPmtPid(pid) || pid == 0x0010 || pid == 0x0011 || pid == 0x0012 ||
            pid == 0x0013 || pid == 0x0014 || pid == kAtscPsipPid || pid == kIsdbBitPid ||
-           (networkPid_ && pid == *networkPid_) || intPids_.contains(pid);
+           (networkPid_ && pid == *networkPid_) || intPids_.contains(pid) || cuePids_.contains(pid);
 }
 
 void Analyzer::noteStandard(Pid pid, std::uint8_t tid)
@@ -419,16 +419,23 @@ void Analyzer::onSection(Pid pid, std::span<const std::uint8_t> section)
     // Long-form sections carry a CRC_32; so does the TOT (table_id 0x73), though it's
     // short-form. The TDT (0x70) has none, nor does the stuffing table (0x72), whose
     // bytes are arbitrary even when section_syntax_indicator is set.
-    const bool hasCrc = h->tableId != 0x72 && (h->syntaxIndicator || h->tableId == 0x73);
+    // SCTE 35's splice_info_section (0xFC) is short-form but has one too.
+    const bool cue = cuePids_.contains(pid);
+    const bool hasCrc = h->tableId != 0x72 && (h->syntaxIndicator || h->tableId == 0x73 || (cue && h->tableId == 0xFC));
     const bool foreign = pid == kAtscPsipPid || pid == kIsdbBitPid; // read only to tell the standard
     if (hasCrc && !sectionCrcValid(section)) { // the section is not used
         ++pidStats_[pid].crcErrors;
-        if (!intPids_.contains(pid) && !foreign) // 2.2 covers PSI/SI tables, not the INT or PSIP
+        if (!intPids_.contains(pid) && !foreign && !cue) // 2.2 covers PSI/SI tables, not the INT, PSIP or SCTE 35
             raise(Indicator::CrcError, pid, std::format("CRC error in a section with table_id 0x{:02X}", h->tableId));
         return;
     }
     noteStandard(pid, h->tableId);
     if (foreign) return;
+
+    if (cue) {
+        if (h->tableId == 0xFC) handleCue(pid, section);
+        return;
+    }
 
     // IP/MAC Notification Table (EN 301 192) on a PID the PMTs mark as INT.
     if (intPids_.contains(pid)) {
@@ -653,12 +660,44 @@ void Analyzer::rebuildPidDeadlines()
         if (prog.pmt)
             for (const auto& s : prog.pmt->streams)
                 if (findDataBroadcastId(s.descriptors) == std::uint16_t{0x000B}) ints.insert(s.pid);
+    // SCTE 35 cue PIDs (stream_type 0x86), with their program's PCR PID for the pre-roll.
+    cuePids_.clear();
+    for (const auto& [num, prog] : programs_)
+        if (prog.pmt)
+            for (const auto& s : prog.pmt->streams)
+                if (s.streamType == 0x86) cuePids_.emplace(s.pid, prog.pmt->pcrPid);
     if (ints != intPids_) {
         intPids_ = std::move(ints);
         std::erase_if(intSections_, [this](const auto& kv) { return !intPids_.contains(std::get<0>(kv.first)); });
     }
     std::erase_if(ptsDeadlines_, [this](const auto& kv) { return !esTypes_.contains(kv.first); });
     rebuildReferenced();
+}
+
+void Analyzer::handleCue(Pid pid, std::span<const std::uint8_t> section)
+{
+    CueEvent e;
+    e.time = now_;
+    e.pid = pid;
+    std::string why;
+    e.info = parseSpliceInfo(section, &why);
+    e.summary = e.info ? describeSplice(*e.info) : "malformed: " + why;
+    if (e.info && e.info->spliceTime) {
+        const auto pcr = pcr_.find(cuePids_.at(pid));
+        if (pcr != pcr_.end() && pcr->second.last) {
+            constexpr std::int64_t kWrap = std::int64_t{1} << 33;
+            std::int64_t d = (*e.info->spliceTime - static_cast<std::int64_t>(*pcr->second.last / 300)) % kWrap;
+            if (d > kWrap / 2) d -= kWrap;
+            if (d < -kWrap / 2) d += kWrap;
+            if (d > -90'000LL * 600 && d < 90'000LL * 600) e.preRoll = static_cast<double>(d) / 90'000.0;
+        }
+    }
+    ++cueCount_;
+    if (e.info && e.info->commandType != 0x00) // splice_null is a heartbeat
+        coreLog()->debug("SCTE 35 on PID {:#06x}: {}", pid, e.summary);
+    cues_.push_back(std::move(e));
+    while (cues_.size() > kMaxCues) cues_.pop_front();
+    if (onCue_) onCue_(cues_.back());
 }
 
 // ---------------------------------------------------------------------------
@@ -1219,6 +1258,17 @@ void Analyzer::raise(Indicator i, std::optional<Pid> pid, std::string detail, Er
     events_.push_back({now_, i, pid, std::move(detail)});
     if (onError_) onError_(events_.back());
     while (events_.size() > options_.maxEvents) events_.pop_front();
+}
+
+void Analyzer::raiseContent(Indicator i, Pid pid, std::string detail)
+{
+    if (info(i).priority != kContentChecks || alarms_.contains(alarmKey(i, pid))) return;
+    raise(i, pid, std::move(detail), ErrorKind::Condition);
+}
+
+void Analyzer::clearContent(Indicator i, Pid pid)
+{
+    if (info(i).priority == kContentChecks) clearCondition(i, pid);
 }
 
 // The condition behind an alarm has ended (PAT arrived, sync regained, ...). The

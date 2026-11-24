@@ -22,6 +22,7 @@ Json toJson(const core::AlarmEvent& a);
 Json toJson(const core::ErrorEvent& e);
 Json toJson(const app::BitrateSample& b);
 Json toJson(const core::CaptureClip& c);
+Json toJson(const core::CueEvent& c);
 
 // The indicators in order: id ("1.1"), name, priority (4 = PES checks). Snapshot
 // "indicators" arrays use the same order.

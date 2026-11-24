@@ -10,6 +10,7 @@
     { priority: 2, title: 'Priority 2' },
     { priority: 3, title: 'Priority 3 (DVB SI)' },
     { priority: 4, title: 'PES checks (not TR 101 290)' },
+    { priority: 5, title: 'Content checks (decoded pictures and sound)' },
   ];
 
   const active = $derived(new Set(s.activeAlarms.map((a) => a.indicator)));
@@ -25,6 +26,9 @@
     let note = '';
     if (info.priority === 3 && !s.priority3Active && !stats.count) {
       color = 'grey';
+    } else if (info.priority === 5 && !s.content?.active && !stats.count) {
+      color = 'grey';
+      note = 'not checked';
     } else if (info.id === '2.4' && !stats.count && !pcrMeasured) {
       color = 'grey';
       note = anyPcr ? 'n/a (VBR)' : 'n/a (no PCR)';
@@ -43,6 +47,13 @@
           {s.priority3 === 'off'
             ? 'Not checked: Priority 3 is off.'
             : `Not checked: the stream ${s.siStandard === 'not yet known' ? 'may not be' : 'is not'} DVB (${s.siStandard}${s.siEvidence ? ', ' + s.siEvidence : ''}).`}
+        </p>
+      {/if}
+      {#if g.priority === 5 && !s.content?.active}
+        <p class="dim small">
+          Not checked: {s.content?.note || 'off'}.{s.content?.note === "the file isn't read in real time"
+            ? ' Tick "real time" and restart to check it.'
+            : ''}
         </p>
       {/if}
       <table>
