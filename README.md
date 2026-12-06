@@ -57,6 +57,12 @@ It can run as:
 
 ## Screenshots
 
+**Desktop application** (Dear ImGui), receiving the same three-service MPTS over UDP:
+
+![The desktop application: input, overview, TR 101 290, video and bitrate panels](docs/screenshots/gui.png)
+
+**Web UI**
+
 | | |
 |---|---|
 | ![Alarms: every error grouped into runs, with the active alarm on top](docs/screenshots/alarms.png) | ![Content checks: black picture and audio silence detected on a decoded stream](docs/screenshots/content.png) |
