@@ -197,9 +197,15 @@ Planned:
 - Authentication for the server.
 - More alarm outputs: history database, Prometheus, syslog/SNMP.
 
-## License notes
+## License
 
-FFmpeg is linked statically and built under the LGPL (no GPL components). Distributing the
-binaries brings LGPL obligations, including allowing users to relink against another FFmpeg.
-The other dependencies use permissive licences: zlib (SDL3), MIT (Dear ImGui, ImPlot,
-spdlog, civetweb, nlohmann/json) and MPL-2.0 (libsrt).
+The Vidalizer is licensed under the [Apache License 2.0](LICENSE). See [NOTICE](NOTICE).
+
+Third-party libraries keep their own licences. FFmpeg is linked statically and built under the
+LGPL (no GPL components). Anyone distributing the binaries must meet the LGPL, including letting
+users relink against another FFmpeg. The other dependencies use permissive licences:
+
+- zlib: SDL3.
+- MIT: Dear ImGui, ImPlot, spdlog, civetweb, nlohmann/json.
+- Apache-2.0: OpenSSL 3.
+- MPL-2.0: libsrt.

@@ -1,0 +1,15 @@
+The Vidalizer
+Copyright 2026 Dan Siewers
+
+This product is licensed under the Apache License, Version 2.0 (see LICENSE).
+
+It is built with third-party software under its own licences, fetched at build time
+and not included in this repository:
+
+- FFmpeg (LGPL 2.1 or later; built without GPL components, linked statically).
+  Anyone distributing binaries must meet the LGPL: offer FFmpeg's source and allow
+  relinking against a modified FFmpeg (for example by providing the object files).
+- libsrt (MPL 2.0)
+- OpenSSL 3 (Apache 2.0)
+- SDL3 (zlib)
+- Dear ImGui, ImPlot, spdlog, civetweb, nlohmann/json (MIT)
